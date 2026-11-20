@@ -732,6 +732,8 @@ class Struct:
 
         annotations = get_annotations(self.cls)
         for label, type_ in annotations.items():
+            if type_ is largearray or matches_array_class(type_, largearray):
+                raise TypeError("wp.largearray is not supported in structs.")
             _validate_array_parameter_annotation(type_, f"Struct field '{label}'")
             self.vars[label] = Var(label, type_)
 
@@ -1829,6 +1831,20 @@ def specialize_callable_func(func, callable_arg_values):
     return specialized_func
 
 
+def check_largearray_index(index_type, constant) -> None:
+    """Reject a constant index into a ``wp.largearray`` that its 32-bit literal type would truncate.
+
+    Warp types a plain integer literal as ``int32``, so ``x[2147483652]`` would silently wrap to a
+    negative index even though the array accepts 64-bit indices. Indices wrapped in
+    ``wp.int64()``, ``wp.uint32()`` etc. and non-constant indices are left alone.
+    """
+    if index_type is int32 and type(constant) is int and not -(2**31) <= constant < 2**31:
+        raise WarpCodegenError(
+            f"Index {constant} into a wp.largearray does not fit in a 32-bit integer literal. "
+            f"Wrap it in wp.int64(), e.g. x[wp.int64({constant})]."
+        )
+
+
 def get_arg_type(arg: Var | Any) -> type:
     arg = strip_reference(arg)
 
@@ -2906,9 +2922,63 @@ class Adjoint:
 
                 arg_type_reprs.append(type_repr(arg_type))
 
+        largearray_error = adj._largearray_resolution_error(func, arg_types, kwarg_types)
+        if largearray_error is not None:
+            raise WarpCodegenError(f"{largearray_error} Got inputs with types: [{', '.join(arg_type_reprs)}]")
+
         raise WarpCodegenError(
             f"Couldn't find function overload for '{func.key}' that matched inputs with types: [{', '.join(arg_type_reprs)}]"
         )
+
+    @staticmethod
+    def _largearray_resolution_error(func, arg_types, kwarg_types) -> str | None:
+        """Explain an unresolved call that involves ``wp.largearray``, or return ``None``.
+
+        Only reached once overload resolution has failed, so it costs nothing for calls that resolve.
+        """
+
+        def is_largearray(t):
+            return matches_array_class(strip_reference(t), largearray)
+
+        supplied_types = (*arg_types, *kwarg_types.values())
+        if func.is_builtin():
+            if not any(is_largearray(t) for t in supplied_types):
+                return None
+            if func.key == "view":
+                return "wp.largearray does not support slicing or views."
+            return f"Built-in '{func.key}' does not support wp.largearray with these arguments."
+
+        # Include the declared signatures in errors for user calls involving largearray.
+        overloads = [
+            *getattr(func, "user_overloads", {}).values(),
+            *getattr(func, "user_templates", {}).values(),
+        ] or [func]
+        param_types = [t for f in overloads for t in f.input_types.values()]
+        if not any(is_largearray(t) for t in (*supplied_types, *param_types)):
+            return None
+
+        def mismatched_array_families(arg, param):
+            arg, param = strip_reference(arg), strip_reference(param)
+            return is_array(arg) and is_array(param) and is_largearray(arg) != is_largearray(param)
+
+        family_mismatches = []
+        for overload in overloads:
+            try:
+                bound_types = overload.signature.bind(*arg_types, **kwarg_types).arguments
+            except TypeError:
+                continue
+            family_mismatches.append(
+                any(mismatched_array_families(t, overload.input_types[name]) for name, t in bound_types.items())
+            )
+
+        conversion_error = ""
+        if family_mismatches and all(family_mismatches):
+            conversion_error = " (wp.largearray and other array types do not convert to each other)"
+
+        signatures = "; ".join(
+            "(" + ", ".join(f"{name}: {type_repr(t)}" for name, t in f.input_types.items()) + ")" for f in overloads
+        )
+        return f"Couldn't find function overload for '{func.key}'{conversion_error}. Expected inputs: {signatures}."
 
     @staticmethod
     def has_manual_ref_adjoint(func):
@@ -3881,8 +3951,8 @@ class Adjoint:
         adj.loop_blocks.append(cond_block)
         adj.add_forward(f"start_{cond_block.label}:;")
 
-        c = adj.eval(cond)
-        c = adj.load(c)
+        c = adj.load(adj.eval(cond))
+        c = adj.convert_largearray_condition(c)
 
         adj.add_forward(f"if (({c.emit()}) == false) goto end_{cond_block.label};")
 
@@ -3975,6 +4045,15 @@ class Adjoint:
             var = Var(label="return_type", type=ret_type)
             adj.return_var = (var,)
 
+    def convert_largearray_condition(adj, cond):
+        if not matches_array_class(strip_reference(cond.type), largearray):
+            return cond
+
+        cond = adj.load(cond)
+        guard = adj.add_var(builtins.bool)
+        adj.add_forward(f"{guard.emit()} = bool({cond.emit()});")
+        return guard
+
     def emit_If(adj, node):
         if len(node.body) == 0:
             return None
@@ -3992,6 +4071,7 @@ class Adjoint:
                     adj.eval(stmt)
             return None
 
+        cond = adj.convert_largearray_condition(cond)
         if not is_reference(cond.type) and any(var is cond for var in adj.symbols.values()):
             # A dynamic loop can overwrite a named value guard. Snapshot it so branch
             # execution, merging, and reverse guards share the same decision. Unnamed
@@ -4064,6 +4144,8 @@ class Adjoint:
         if cond.constant is not None:
             return adj.eval(node.body) if cond.constant else adj.eval(node.orelse)
 
+        cond = adj.convert_largearray_condition(cond)
+
         def load_ifexp_branch(var):
             if is_reference(var.type):
                 return adj.add_builtin_call("copy", [var])
@@ -4105,31 +4187,29 @@ class Adjoint:
         # Short-circuit evaluation: only evaluate subsequent operands
         # if the result so far permits it (true for 'and', false for 'or').
         output = adj.add_var(builtins.bool)
-        first = adj.eval(node.values[0])
-        first = adj.load(first)
-        adj.add_forward(f"{output.emit()} = {first.emit()};")
+        first = adj.load(adj.eval(node.values[0]))
+        first_expr = first.emit()
+        # Assignment needs an explicit conversion. Subsequent operands are in a boolean context.
+        if matches_array_class(first.type, largearray):
+            first_expr = f"bool({first_expr})"
+        adj.add_forward(f"{output.emit()} = {first_expr};")
 
+        op_str = "&&" if is_and else "||"
+        guard = output.emit() if is_and else f"!{output.emit()}"
         for expr in node.values[1:]:
-            # Guard: only evaluate next operand if short-circuit condition holds
-            if is_and:
-                adj.add_forward(f"if ({output.emit()}) {{")
-                adj.add_reverse("}")
-            else:
-                adj.add_forward(f"if (!{output.emit()}) {{")
-                adj.add_reverse("}")
+            # The operand can overwrite the result used to decide whether it ran.
+            entered = adj.add_var(builtins.bool)
+            adj.add_forward(f"if ({guard}) {{", replay=f"{entered.emit()} = {guard}; if ({entered.emit()}) {{")
+            adj.add_reverse("}")
             adj.indent()
 
             val = adj.eval(expr)
             val = adj.load(val)
-            op_str = "&&" if is_and else "||"
             adj.add_forward(f"{output.emit()} = {output.emit()} {op_str} {val.emit()};")
 
             adj.dedent()
             adj.add_forward("}")
-            if is_and:
-                adj.add_reverse(f"if ({output.emit()}) {{")
-            else:
-                adj.add_reverse(f"if (!{output.emit()}) {{")
+            adj.add_reverse(f"if ({entered.emit()}) {{")
 
         return output
 
@@ -4868,6 +4948,9 @@ class Adjoint:
             target = adj.eval(value.value)
             target_type = strip_reference(target.type)
 
+            if matches_array_class(target_type, largearray):
+                raise WarpCodegenError("wp.largearray does not support slicing or views.")
+
             if hasattr(target_type, "_wp_generic_type_hint_"):
                 # Compound slicing.
                 length = target_type._shape_[0]
@@ -5281,7 +5364,12 @@ class Adjoint:
 
             return tuple(indices)
         else:
-            return tuple(adj.eval(x) for x in nodes)
+            indices = tuple(adj.eval(x) for x in nodes)
+            if warp._src.types.matches_array_class(target_type, warp._src.types.largearray):
+                for index in indices:
+                    if isinstance(index, Var):
+                        check_largearray_index(index.type, index.constant)
+            return indices
 
     def emit_indexing(adj, target, indices, *, as_target=False):
         target_type = strip_reference(target.type)
@@ -5299,7 +5387,10 @@ class Adjoint:
                 indices = tuple(adj.load(x) for x in indices)
                 if (
                     as_target
-                    and warp._src.types.matches_array_class(target_type, warp._src.types.array)
+                    and (
+                        warp._src.types.matches_array_class(target_type, warp._src.types.array)
+                        or warp._src.types.matches_array_class(target_type, warp._src.types.largearray)
+                    )
                     and (type_is_composite(target_type.dtype) or isinstance(target_type.dtype, Struct))
                 ):
                     origin = adj.reference_origin_for_var(target)
@@ -8055,18 +8146,25 @@ def cpu_linear_tid_specialization_candidate(adj):
     return any(is_tile(var.type) or is_tile_stack(var.type) for var in adj.variables)
 
 
-def cpu_linear_contiguous_specialization_candidate(adj, block_dim):
-    """Return whether a CPU kernel can specialize both coordinates and array strides."""
-    array_args = [arg for arg in adj.args if matches_array_class(arg.type, array)]
-    # Simple 1D kernels benefit even without rolled loops; mixed-dimensional
-    # kernels retain the original loop and tile profitability gate.
-    return (
-        block_dim == 1
-        and adj.kernel_dim == 1
-        and (adj.uses_scalar_tid or adj.uses_tid_linear)
-        and any(arg.type.ndim == 1 for arg in array_args)
-        and (cpu_linear_tid_specialization_candidate(adj) or all(arg.type.ndim == 1 for arg in array_args))
-    )
+def _cpu_linear_contiguous_specialization(adj, block_dim):
+    """Return the arguments, stride member, signed loop type, and launch size limit."""
+    if block_dim != 1 or adj.kernel_dim != 1 or not (adj.uses_scalar_tid or adj.uses_tid_linear):
+        return None
+
+    regular_args = [arg for arg in adj.args if matches_array_class(arg.type, array)]
+    if regular_args:
+        # Mixed-dimensional kernels retain the loop and tile profitability gate.
+        contiguous_args = [arg for arg in regular_args if arg.type.ndim == 1]
+        if contiguous_args and (
+            len(contiguous_args) == len(regular_args) or cpu_linear_tid_specialization_candidate(adj)
+        ):
+            return contiguous_args, "strides[0]", "int", "0x7fffffff"
+    elif adj.uses_tid_linear and not adj.uses_tid:
+        array_args = [arg for arg in adj.args if is_array(arg.type)]
+        if array_args and all(matches_array_class(arg.type, largearray) for arg in array_args):
+            return array_args, "stride", "wp::int64", "0x7fffffffffffffffULL"
+
+    return None
 
 
 # Inline task wrappers before LLVM's general optimization passes. Otherwise
@@ -8083,8 +8181,8 @@ static WP_FORCEINLINE void {name}_cpu_forward_tasks(
     auto args = *_wp_args;
     if constexpr (wp_linear_contiguous)
     {{
-        // A signed counter keeps array addresses affine after wp.tid() casts to int.
-        for (int task_index = 0; task_index < (int)bounds.size; ++task_index)
+        // A signed counter keeps linear array addresses affine.
+        for ({linear_index_type} task_index = 0; task_index < ({linear_index_type})bounds.size; ++task_index)
         {{
             {name}_cpu_kernel_forward<wp_linear_contiguous>(bounds, (size_t)task_index, &args);
         }}
@@ -8182,7 +8280,7 @@ static WP_FORCEINLINE void {name}_cpu_backward_tasks(
     auto adj_args = *_wp_adj_args;
     if constexpr (wp_linear_contiguous)
     {{
-        for (int task_index = 0; task_index < (int)bounds.size; ++task_index)
+        for ({linear_index_type} task_index = 0; task_index < ({linear_index_type})bounds.size; ++task_index)
         {{
             {name}_cpu_kernel_backward<wp_linear_contiguous>(
                 bounds, (size_t)task_index, &args, &adj_args);
@@ -9046,9 +9144,9 @@ def codegen_kernel(kernel, device, options):
             "external entry-point runtimes such as OptiX do not accept Warp's shared-memory allocator."
         )
 
-    cpu_linear_contiguous = False
+    cpu_specialization = None
     if device == "cpu":
-        cpu_linear_contiguous = cpu_linear_contiguous_specialization_candidate(adj, options["block_dim"])
+        cpu_specialization = _cpu_linear_contiguous_specialization(adj, options["block_dim"])
         template_forward = cpu_kernel_template_forward
         template_backward = cpu_kernel_template_backward
     elif is_external_constant_params_entry:
@@ -9073,10 +9171,10 @@ def codegen_kernel(kernel, device, options):
         "constant_params_alias": "",
     }
 
-    contiguous_args = [arg for arg in adj.args if matches_array_class(arg.type, array) and arg.type.ndim == 1]
     forward_array_setup = ""
     backward_array_setup = ""
-    if device == "cpu" and cpu_linear_contiguous:
+    if cpu_specialization is not None:
+        contiguous_args, stride_member, _, _ = cpu_specialization
         args_type = f"wp_args_{kernel.get_mangled_name()}"
         forward_lines = [
             f"    {args_type} wp_contiguous_args;",
@@ -9086,7 +9184,7 @@ def codegen_kernel(kernel, device, options):
         ]
         for arg in contiguous_args:
             dtype = Var.dtype_to_ctype(arg.type.dtype)
-            forward_lines.append(f"        wp_contiguous_args.{arg.emit()}.strides[0] = sizeof({dtype});")
+            forward_lines.append(f"        wp_contiguous_args.{arg.emit()}.{stride_member} = sizeof({dtype});")
         forward_lines.extend(("        _wp_args = &wp_contiguous_args;", "    }"))
         forward_array_setup = "\n".join(forward_lines)
 
@@ -9100,8 +9198,8 @@ def codegen_kernel(kernel, device, options):
         ]
         for arg in contiguous_args:
             dtype = Var.dtype_to_ctype(arg.type.dtype)
-            backward_lines.append(f"        wp_contiguous_args.{arg.emit()}.strides[0] = sizeof({dtype});")
-            backward_lines.append(f"        wp_contiguous_adj_args.{arg.emit()}.strides[0] = sizeof({dtype});")
+            backward_lines.append(f"        wp_contiguous_args.{arg.emit()}.{stride_member} = sizeof({dtype});")
+            backward_lines.append(f"        wp_contiguous_adj_args.{arg.emit()}.{stride_member} = sizeof({dtype});")
         backward_lines.extend(
             (
                 "        _wp_args = &wp_contiguous_args;",
@@ -9267,26 +9365,27 @@ def codegen_module(kernel, device, options):
     }
 
     if options["block_dim"] == 1:
-        if cpu_linear_contiguous_specialization_candidate(kernel.adj, options["block_dim"]):
-            contiguous_args = [
-                arg for arg in kernel.adj.args if matches_array_class(arg.type, array) and arg.type.ndim == 1
-            ]
+        cpu_specialization = _cpu_linear_contiguous_specialization(kernel.adj, options["block_dim"])
+        template_fmt_args["linear_index_type"] = "int"
+        if cpu_specialization is not None:
+            contiguous_args, stride_member, index_type, size_limit = cpu_specialization
+            template_fmt_args["linear_index_type"] = index_type
             forward_conditions = []
             backward_conditions = []
             for arg in contiguous_args:
                 dtype = Var.dtype_to_ctype(arg.type.dtype)
-                forward_conditions.append(f"_wp_args->{arg.emit()}.strides[0] == (int)sizeof({dtype})")
-                backward_conditions.append(f"_wp_args->{arg.emit()}.strides[0] == (int)sizeof({dtype})")
-                backward_conditions.append(f"_wp_adj_args->{arg.emit()}.strides[0] == (int)sizeof({dtype})")
+                stride_condition = f"_wp_args->{arg.emit()}.{stride_member} == (int)sizeof({dtype})"
+                forward_conditions.append(stride_condition)
+                backward_conditions.append(stride_condition)
+                backward_conditions.append(f"_wp_adj_args->{arg.emit()}.{stride_member} == (int)sizeof({dtype})")
 
             # Read independent packed stride checks eagerly. A short-circuit chain can
             # make LLVM classify the contiguous task loop as cold and prevent inlining.
-            # Retain the outer coordinate short circuit and keep launches larger than
-            # INT_MAX on the size_t task loop.
+            # Retain the outer coordinate check and guard narrowing the launch size.
             forward_condition = " & ".join(f"({condition})" for condition in forward_conditions)
             backward_condition = " & ".join(f"({condition})" for condition in backward_conditions)
             template_fmt_args["forward_dispatch"] = (
-                "    const bool wp_linear_contiguous = dim->coord_mult == 1 && dim->size <= 0x7fffffff\n"
+                f"    const bool wp_linear_contiguous = dim->coord_mult == 1 && dim->size <= {size_limit}\n"
                 f"        && ({forward_condition});\n"
                 "    if (wp_linear_contiguous)\n"
                 f"        {name}_cpu_forward_tasks<true>(dim, _wp_args);\n"
@@ -9294,7 +9393,7 @@ def codegen_module(kernel, device, options):
                 f"        {name}_cpu_forward_tasks<false>(dim, _wp_args);"
             )
             template_fmt_args["backward_dispatch"] = (
-                "    const bool wp_linear_contiguous = dim->coord_mult == 1 && dim->size <= 0x7fffffff\n"
+                f"    const bool wp_linear_contiguous = dim->coord_mult == 1 && dim->size <= {size_limit}\n"
                 f"        && ({backward_condition});\n"
                 "    if (wp_linear_contiguous)\n"
                 f"        {name}_cpu_backward_tasks<true>(dim, _wp_args, _wp_adj_args);\n"

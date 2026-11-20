@@ -1414,7 +1414,17 @@ def test_bf16_torch_compound_types(test, device):
 
 
 class TestTorch(unittest.TestCase):
-    pass
+    def test_large_tensor_descriptor_rejected_before_gradient_allocation(self):
+        try:
+            torch = _import_torch()
+        except Exception as error:
+            self.skipTest(f"Torch is unavailable: {error}")
+
+        # Expand one element without allocating storage for the full shape.
+        tensor = torch.empty(1, device="cpu").expand(2**31)
+        with self.assertRaisesRegex(ValueError, "The 32-bit array descriptor"):
+            wp.from_torch(tensor, requires_grad=True, return_ctype=True)
+        self.assertIsNone(tensor.grad)
 
 
 try:

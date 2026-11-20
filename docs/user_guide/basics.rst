@@ -145,10 +145,9 @@ differ only in the last index access adjacent array elements. On CUDA devices,
 this is the preferred pattern for coalesced global memory access.
 
 This is also useful when a logical data set has more than :math:`2^{31}-1`
-elements. Because each array dimension must fit in a signed 32-bit integer,
-store the data across multiple dimensions, launch over the array shape, and
-construct a 64-bit linear index when the algorithm is naturally expressed in
-1D:
+elements. Store the data across multiple dimensions and launch over the array
+shape. Use :func:`wp.tid_linear() <warp._src.lang.tid_linear>` to get a 64-bit
+linear index when the algorithm is naturally expressed in 1D.
 
 .. code-block:: python
 
@@ -156,7 +155,7 @@ construct a 64-bit linear index when the algorithm is naturally expressed in
     def process_large_array(values: wp.array2d[wp.float32], logical_size: wp.int64):
         i, j = wp.tid()
 
-        linear = wp.int64(i) * wp.int64(values.shape[1]) + wp.int64(j)
+        linear = wp.tid_linear()
         if linear < logical_size:
             values[i, j] = float(linear % wp.int64(1024))
 
@@ -173,7 +172,7 @@ construct a 64-bit linear index when the algorithm is naturally expressed in
 
 Here, the array shape pads the allocation beyond ``logical_size``. The bounds
 check skips those padded elements while preserving coalesced access for the
-contiguous region.
+contiguous region. For one-dimensional storage, see :ref:`large_arrays`.
 
 Arrays
 ------

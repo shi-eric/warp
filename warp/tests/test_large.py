@@ -7,7 +7,6 @@ import unittest
 from typing import Any
 
 import warp as wp
-from warp._src.types import check_array_shape
 from warp.tests.unittest_utils import *
 
 
@@ -126,13 +125,22 @@ def test_large_arrays(test, device):
                 gc.collect()
 
 
-def test_large_array_excessive_zeros(test, device):
-    """Allocate an array with a dimension longer than 2**31 - 1."""
+def test_array_shape_limits(test, device):
+    """Check the last valid shape and the first invalid shape without large allocations."""
+    backing = wp.zeros(1, dtype=wp.int8, device=device)
+    for bits, tail in ((64, ()), (32, (1,))):
+        invalid_extent = 2 ** (bits - 1)
+        shape = (invalid_extent - 1, *tail)
+        array = wp.array(ptr=backing.ptr, shape=shape, dtype=wp.int8, device=device)
+        test.assertEqual(array.shape, shape)
+        test.assertEqual(array.size, invalid_extent - 1)
 
-    with test.assertRaisesRegex(
-        ValueError, "Array shapes must not exceed the maximum representable value of a signed 32-bit integer"
-    ):
-        _ = wp.zeros((2**31), dtype=int, device=device)
+        invalid_shape = (invalid_extent, *tail)
+        with test.subTest(shape=invalid_shape):
+            with test.assertRaisesRegex(ValueError, f"signed {bits}-bit"):
+                wp.zeros(invalid_shape, dtype=wp.int8, device=device)
+            with test.assertRaisesRegex(ValueError, f"signed {bits}-bit"):
+                wp.array(ptr=backing.ptr, shape=invalid_shape, dtype=wp.int8, device=device)
 
 
 # grid_stride=False opts these kernels into the lean 3D launch (grid-stride is the default), so
@@ -304,34 +312,26 @@ class TestLarge(unittest.TestCase):
         wp.launch(count_all_threads, dim=1000, inputs=[test_result], max_blocks=4, device="cpu")
         self.assertEqual(test_result.numpy()[0], 1000)
 
-    def test_large_array_excessive_numpy(self):
-        """Exercise the ``2**31``-element boundary check through ``check_array_shape`` without allocation.
+    def test_numpy_array_shape_limits(self):
+        """Exercise array construction and launch packing using broadcast NumPy views."""
+        scalar = np.ones(1, dtype=np.uint64)
+        shape = (2**31,)
+        vector = np.broadcast_to(scalar, shape)
+        matrix = np.broadcast_to(scalar, (*shape, 1))
 
-        Shape validation is pure Python, so no ndarray or device allocation is needed. The user-facing
-        ``wp.array(ndarray)`` path reaches this same validator via
-        ``wp.array.__init__ -> _init_from_data -> _init_new -> check_array_shape``, and the separate test below covers
-        the integration path.
-        """
-        with self.assertRaisesRegex(
-            ValueError,
-            "Array shapes must not exceed the maximum representable value of a signed 32-bit integer",
-        ):
-            check_array_shape((2**31,))
+        alias = wp.array(vector, copy=False, device="cpu")
+        self.assertEqual(alias.ptr, scalar.ctypes.data)
+        self.assertEqual(alias.strides, (0,))
+        with self.assertRaisesRegex(ValueError, "contiguous source"):
+            wp.array(vector, device="cpu")
+        with self.assertRaisesRegex(ValueError, "signed 32-bit"):
+            wp.array(matrix, device="cpu")
 
-    def test_large_array_excessive_ndarray(self):
-        """Exercise the ``wp.array(ndarray)`` path at the ``2**31`` boundary without allocating a real buffer.
-
-        Runs the ``wp.array(ndarray) -> _init_from_data -> _init_new`` path without allocating a real
-        ``2**31``-element buffer. ``np.broadcast_to`` returns a zero-stride view over a single-element source, and
-        ``np.asarray`` preserves the view (no copy when dtypes match). ``_init_new`` calls ``check_array_shape``
-        before any device allocation, so the ``ValueError`` fires for free.
-        """
-        large_view = np.broadcast_to(np.zeros(1, dtype=np.int8), (2**31,))
-        with self.assertRaisesRegex(
-            ValueError,
-            "Array shapes must not exceed the maximum representable value of a signed 32-bit integer",
-        ):
-            _ = wp.array(large_view, dtype=wp.int8, device="cpu")
+        with self.assertRaisesRegex(ValueError, str(shape[0])):
+            wp.launch(count_elements, dim=1, inputs=[vector], device="cpu")
+        check_matrix = wp.overload(check_array_equal_value_2d, [wp.array2d[wp.uint64], wp.uint64])
+        with self.assertRaisesRegex(ValueError, str(shape[0])):
+            wp.launch(check_matrix, dim=(1, 1), inputs=[matrix, wp.uint64(1)], device="cpu")
 
 
 add_function_test(
@@ -350,7 +350,7 @@ add_function_test(
 )
 
 add_function_test(TestLarge, "test_large_arrays", test_large_arrays, devices=devices)
-add_function_test(TestLarge, "test_large_array_excessive_zeros", test_large_array_excessive_zeros, devices=devices)
+add_function_test(TestLarge, "test_array_shape_limits", test_array_shape_limits, devices=devices)
 
 add_function_test(
     TestLarge,

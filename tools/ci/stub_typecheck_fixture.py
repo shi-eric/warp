@@ -3,10 +3,9 @@
 
 """Static type-checking fixture for the generated stubs.
 
-This kernel is type-checked by pyright and mypy in CI but never launched. It
-pins that registered defaults are optional at the call site, that supported
-Python literals match Warp's runtime behavior, and that omitted type arguments
-produce the same result types as code generation.
+These kernels are type-checked by Pyright and mypy in CI but never launched.
+They cover registered defaults, supported Python literals, result types for
+omitted type arguments, and kernel operations on large-array parameters.
 """
 
 from typing import Literal, assert_type, cast
@@ -56,3 +55,12 @@ def check_builtin_defaults(mesh_id: wp.uint64, p: wp.vec3f, x: wp.float32):
     # The same argument is accepted wherever a built-in declares one.
     wp.vector(1.0, 2.0, length=2, dtype=wp.float64)
     wp.identity(n=3, dtype=wp.float64)
+
+
+@wp.kernel
+def check_largearray(x: wp.largearray[wp.int64]):
+    i = wp.tid_linear()
+    x[i] = i
+    assert_type(x[i], wp.int64)
+    assert_type(x.shape[0], wp.int64)
+    len(x)

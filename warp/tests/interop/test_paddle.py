@@ -736,7 +736,18 @@ def test_direct(test, device):
 
 
 class TestPaddle(unittest.TestCase):
-    pass
+    def test_large_tensor_descriptor_rejected_before_gradient_allocation(self):
+        try:
+            paddle = _import_paddle()
+        except Exception as error:
+            self.skipTest(f"Paddle is unavailable: {error}")
+
+        # A zero-stride view needs storage for only one element.
+        element = paddle.to_tensor([0.0], place=paddle.CPUPlace())
+        tensor = paddle.as_strided(element, (2**31,), (0,))
+        with self.assertRaisesRegex(ValueError, "The 32-bit array descriptor"):
+            wp.from_paddle(tensor, requires_grad=True, return_ctype=True)
+        self.assertIsNone(tensor.grad)
 
 
 try:

@@ -54,10 +54,10 @@ count, the extent corresponding to each coordinate may be at most :math:`2^{31}`
 tuple-valued ``wp.tid()``.
 
 The total number of threads in a multidimensional grid may exceed :math:`2^{31}` when each returned coordinate stays
-within these limits. Use 64-bit arithmetic when flattening such coordinates into a linear index. See
-:ref:`large-array launch indexing <large_launch_indexing>` for an example. Kernels that need a linear
-index beyond :math:`2^{31}-1` can call :func:`wp.tid_linear() <warp._src.lang.tid_linear>` instead, which
-returns a 64-bit index and is not subject to this limit when the kernel does not also call ``wp.tid()``.
+within these limits. Use :func:`wp.tid_linear() <warp._src.lang.tid_linear>` to get the 64-bit flattened
+index. Kernels that only call ``wp.tid_linear()`` can also use larger extents on individual axes.
+See :ref:`large-array launch indexing <large_launch_indexing>` for a multidimensional example and
+:ref:`large_arrays` for one-dimensional arrays.
 
 By default, Warp will try to process one element from the Warp grid in one CUDA thread.
 This is not always possible for kernels launched with multi-dimensional grid bounds, as there are
@@ -79,10 +79,9 @@ Arrays
 ------
 
 * Arrays can have a maximum of four dimensions.
-* Each dimension of a Warp array cannot be greater than the maximum value representable by a 32-bit signed integer,
-  :math:`2^{31}-1`. As a result, one-dimensional Warp arrays cannot represent larger logical data sets; split them
-  across multiple dimensions instead. See :ref:`large-array launch indexing <large_launch_indexing>` for the launch
-  and indexing pattern.
+* Multidimensional arrays are limited to :math:`2^{31}-1` elements per axis. One-dimensional arrays
+  can have up to :math:`2^{63}-1` elements, subject to available memory. See :ref:`large_arrays` for
+  kernel access and operation limits.
 * The byte stride of each dimension with more than one element must fit in a signed 32-bit integer, unless the array
   is empty. For example, a two-dimensional array with several rows needs rows smaller than 2 GiB. Arrays with larger
   strides can be created, sliced, and read back with :meth:`array.numpy() <warp.array.numpy>`, but these calls raise

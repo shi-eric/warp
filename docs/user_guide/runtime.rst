@@ -230,6 +230,47 @@ The following construction methods are provided for allocating zero-initialized 
 * :func:`wp.clone() <warp.clone>`
 
 
+.. _large_arrays:
+
+Large Arrays
+############
+
+A one-dimensional :class:`wp.array <warp.array>` can hold up to :math:`2^{63}-1` elements, subject
+to available memory. When passing an array of more than :math:`2^{31}-1` elements to a kernel,
+annotate its parameter as :class:`wp.largearray[dtype] <warp.largearray>` and get a 64-bit index with
+:func:`wp.tid_linear() <warp._src.lang.tid_linear>`. Allocate the array with the usual constructors.
+
+.. code-block:: python
+
+    import warp as wp
+
+    @wp.kernel
+    def scale(x: wp.largearray[float], factor: float):
+        i = wp.tid_linear()
+        x[i] = factor * x[i]
+
+    x = wp.full(8, 1.0, dtype=float, device="cpu")
+    wp.launch(scale, dim=x.size, inputs=[x, 2.0], device=x.device)
+
+The same kernel accepts larger arrays. The element type must match the annotation and the byte
+stride must fit in a signed 32-bit integer. Use the same annotation in any Warp function that
+receives the array. Reads, writes, atomics, and differentiation through kernels are supported.
+
+Inside a kernel, ``len(x)`` and ``x.shape[0]`` return ``wp.int64`` for a ``wp.largearray`` parameter.
+On the host, both return Python integers for the ``wp.array`` object. Integer literals in kernels
+default to 32 bits, so use explicit 64-bit values for large indices and when doing arithmetic with a
+64-bit index or length, for example ``i + wp.int64(1)``. Use ``wp.tid_linear()`` alone when a launch
+exceeds the per-axis limits of :func:`wp.tid() <warp._src.lang.tid>`. Slicing a ``wp.largearray``
+inside a kernel is unsupported at any length.
+
+Operations that use 32-bit array sizes, including Python slicing, reshaping, and some utilities,
+reject arrays above :math:`2^{31}-1` elements. Use :func:`wp.copy() <warp.copy>` for contiguous
+arrays or a kernel on the tape for a differentiable copy.
+
+Standard CUDA graph capture is supported. APIC capture, including CPU graph capture, is
+unavailable for these kernels. :ref:`Deterministic mode <determinism>` rejects atomics targeting a
+``wp.largearray``. For kernels with backward code enabled, deterministic mode also rejects gradient
+accumulation into a ``wp.largearray`` whose element type contains floating-point values.
 
 .. _Indexed_Arrays:
 

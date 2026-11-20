@@ -68,7 +68,15 @@ from warp._src.codegen import WarpCodegenError, WarpCodegenTypeError, _codegen_l
 from warp._src.function_dispatch import get_warp_function_callsite, warp_function
 from warp._src.logger import get_logger, log_debug, log_error, log_info, log_warning
 from warp._src.texture import Texture1D, Texture2D, Texture3D, texture1d_t, texture2d_t, texture3d_t
-from warp._src.types import LAUNCH_MAX_DIMS, Array, LaunchBounds, array_t, launch_bounds_t, type_repr
+from warp._src.types import (
+    LAUNCH_MAX_DIMS,
+    Array,
+    LaunchBounds,
+    _LargeArrayAnnotation,
+    array_t,
+    launch_bounds_t,
+    type_repr,
+)
 
 _KERNEL_RETURN_ERROR = (
     "Warp kernels cannot return values. Write results to output arguments, "
@@ -11192,92 +11200,106 @@ def pack_arg(kernel, arg_type, arg_name, value, device, adjoint=False):
             # allow for NULL arrays
             return arg_type.__ctype__()
 
-        elif isinstance(value, warp._src.types.array_t):
-            # accept array descriptors verbatim
+        is_large_param = type(arg_type) is _LargeArrayAnnotation
+        if is_large_param:
+            if isinstance(value, warp._src.types.largearray_t):
+                return value
+            expected_family = warp.array
+        elif isinstance(value, array_t):
             return value
-
         else:
-            # check for array type
-            # - in forward passes, array types have to match
-            # - in backward passes, indexed array gradients are regular arrays
+            # Indexed array gradients are passed as regular arrays.
             expected_family = warp.array if adjoint else warp._src.types.concrete_array_type(arg_type)
-            if type(value) is expected_family:
-                # Keep ordinary built-in arrays on the existing fast path.
-                value_family = expected_family
-            else:
-                try:
-                    value_family = warp._src.types._resolve_array_family(value)
-                except TypeError as e:
-                    adj = "adjoint " if adjoint else ""
-                    raise RuntimeError(f"Error launching kernel '{kernel.key}', {adj}argument '{arg_name}': {e}") from e
-            array_matches = value_family is expected_family
 
-            if not array_matches:
-                # if a regular Warp array is required, try converting from __cuda_array_interface__ or __array_interface__
-                if value_family is None and warp._src.types.matches_array_class(arg_type, warp.array):
-                    if device.is_cuda:
-                        # check for __cuda_array_interface__
-                        try:
-                            interface = value.__cuda_array_interface__
-                        except AttributeError:
-                            pass
-                        else:
-                            return warp._src.types.array_ctype_from_interface(
-                                interface, dtype=arg_type.dtype, owner=value
-                            )
-                    else:
-                        # check for __array_interface__
-                        try:
-                            interface = value.__array_interface__
-                        except AttributeError:
-                            pass
-                        else:
-                            return warp._src.types.array_ctype_from_interface(
-                                interface, dtype=arg_type.dtype, owner=value
-                            )
-                        # check for __array__() method, e.g. Torch CPU tensors
-                        try:
-                            interface = value.__array__().__array_interface__
-                        except AttributeError:
-                            pass
-                        else:
-                            return warp._src.types.array_ctype_from_interface(
-                                interface, dtype=arg_type.dtype, owner=value
-                            )
-
-                adj = "adjoint " if adjoint else ""
-                raise RuntimeError(
-                    f"Error launching kernel '{kernel.key}', {adj}argument '{arg_name}' expects an array of type {warp._src.types.type_repr(arg_type)}, but passed value has type {type(value).__name__}."
-                )
-
-            # check subtype
-            if not warp._src.types.types_equal(value.dtype, arg_type.dtype):
-                adj = "adjoint " if adjoint else ""
-                raise RuntimeError(
-                    f"Error launching kernel '{kernel.key}', {adj}argument '{arg_name}' expects an array with dtype={arg_type.dtype} but passed array has dtype={value.dtype}."
-                )
-
-            # check dimensions
-            if value.ndim != arg_type.ndim:
-                adj = "adjoint " if adjoint else ""
-                raise RuntimeError(
-                    f"Error launching kernel '{kernel.key}', {adj}argument '{arg_name}' expects an array with {arg_type.ndim} dimension(s) but the passed array has {value.ndim} dimension(s)."
-                )
-
-            # Optional diagnostic check for mixed-device launches. By default, array pointers are passed
-            # through and the hardware access rules determine whether the launch is valid.
-            if warp.config.launch_array_access_mode != warp.config.LaunchArrayAccessMode.RELAXED:
-                _validate_launch_array_access(kernel, arg_name, value, device)
-
-            if type(value) is expected_family:
-                return value.__ctype__()
+        if type(value) is expected_family:
+            value_family = expected_family
+        else:
             try:
-                return warp._src.types._validate_array_subclass_descriptor(
-                    value, value.__ctype__(), expected_family, arg_type.ndim
-                )
-            except Exception as e:
+                value_family = warp._src.types._resolve_array_family(value)
+            except TypeError as e:
                 adj = "adjoint " if adjoint else ""
                 raise RuntimeError(f"Error launching kernel '{kernel.key}', {adj}argument '{arg_name}': {e}") from e
+
+        if value_family is not expected_family:
+            # if a regular Warp array is required, try converting from __cuda_array_interface__ or __array_interface__
+            if value_family is None and warp._src.types.matches_array_class(arg_type, warp.array):
+                if device.is_cuda:
+                    # check for __cuda_array_interface__
+                    try:
+                        interface = value.__cuda_array_interface__
+                    except AttributeError:
+                        pass
+                    else:
+                        return warp._src.types.array_ctype_from_interface(interface, dtype=arg_type.dtype, owner=value)
+                else:
+                    # check for __array_interface__
+                    try:
+                        interface = value.__array_interface__
+                    except AttributeError:
+                        pass
+                    else:
+                        return warp._src.types.array_ctype_from_interface(interface, dtype=arg_type.dtype, owner=value)
+                    # check for __array__() method, e.g. Torch CPU tensors
+                    try:
+                        interface = value.__array__().__array_interface__
+                    except AttributeError:
+                        pass
+                    else:
+                        return warp._src.types.array_ctype_from_interface(interface, dtype=arg_type.dtype, owner=value)
+
+            adj = "adjoint " if adjoint else ""
+            raise RuntimeError(
+                f"Error launching kernel '{kernel.key}', {adj}argument '{arg_name}' expects an array of type {warp._src.types.type_repr(arg_type)}, but passed value has type {type(value).__name__}."
+            )
+
+        # check subtype
+        if not warp._src.types.types_equal(value.dtype, arg_type.dtype):
+            adj = "adjoint " if adjoint else ""
+            raise RuntimeError(
+                f"Error launching kernel '{kernel.key}', {adj}argument '{arg_name}' expects an array with dtype={arg_type.dtype} but passed array has dtype={value.dtype}."
+            )
+
+        # check dimensions
+        if value.ndim != arg_type.ndim:
+            adj = "adjoint " if adjoint else ""
+            raise RuntimeError(
+                f"Error launching kernel '{kernel.key}', {adj}argument '{arg_name}' expects an array with {arg_type.ndim} dimension(s) but the passed array has {value.ndim} dimension(s)."
+            )
+
+        # Optional diagnostic check for mixed-device launches. By default, array pointers are passed
+        # through and the hardware access rules determine whether the launch is valid.
+        if warp.config.launch_array_access_mode != warp.config.LaunchArrayAccessMode.RELAXED:
+            _validate_launch_array_access(kernel, arg_name, value, device)
+
+        if is_large_param:
+            if type(value) is not warp.array and type(value).__ctype__ is not warp.array.__ctype__:
+                # The 64-bit descriptor is built from the array attributes.
+                adj = "adjoint " if adjoint else ""
+                raise RuntimeError(
+                    f"Error launching kernel '{kernel.key}', {adj}argument '{arg_name}': array subclass "
+                    f"'{type(value).__qualname__}' overrides __ctype__(); array subclasses with a custom descriptor "
+                    "are not supported for wp.largearray parameters."
+                )
+            try:
+                return value.__ctype64__()
+            except (TypeError, ValueError) as e:
+                adj = "adjoint " if adjoint else ""
+                raise RuntimeError(f"Error launching kernel '{kernel.key}', {adj}argument '{arg_name}': {e}") from e
+
+        if type(value) is expected_family:
+            try:
+                return value.__ctype__()
+            except ValueError as e:
+                # e.g. a large array passed to a parameter that uses the 32-bit descriptor
+                adj = "adjoint " if adjoint else ""
+                raise RuntimeError(f"Error launching kernel '{kernel.key}', {adj}argument '{arg_name}': {e}") from e
+        try:
+            return warp._src.types._validate_array_subclass_descriptor(
+                value, value.__ctype__(), expected_family, arg_type.ndim
+            )
+        except Exception as e:
+            adj = "adjoint " if adjoint else ""
+            raise RuntimeError(f"Error launching kernel '{kernel.key}', {adj}argument '{arg_name}': {e}") from e
 
     # Handle Texture1D, Texture2D and Texture3D types (when used as type annotations)
     elif arg_type is Texture1D:
@@ -15572,6 +15594,21 @@ def copy(
     if count == 0:
         return
 
+    if runtime.tape:
+        large = dest if getattr(dest, "_is_large", False) else src
+        if (
+            getattr(large, "_is_large", False)
+            and getattr(src, "grad", None) is not None
+            and getattr(dest, "grad", None) is not None
+        ):
+            # The copy adjoint slices the gradients and launches a kernel with wp.array parameters.
+            raise ValueError(
+                f"wp.copy() of an array with more than 2**31 - 1 elements (got {large.shape[0]}) cannot be "
+                "recorded on a wp.Tape, because the copy's adjoint does not support large arrays. Copy the "
+                "array outside the tape, or copy it with a kernel that takes wp.largearray[...] parameters, "
+                "which the tape records and differentiates."
+            )
+
     # figure out the stream for the copy
     if stream is None:
         if dest.device.is_cuda:
@@ -15614,6 +15651,11 @@ def copy(
     # are not contiguous, we must use temporary staging buffers for the transfer.
     # TODO: We can skip the staging if device access is enabled.
     if src.device != dest.device:
+        if not (src.is_contiguous and dest.is_contiguous):
+            for arr in (src, dest):
+                if getattr(arr, "_is_large", False):
+                    raise warp._src.types.large_array_error(arr, "Non-contiguous wp.copy()")
+
         # If the source is not contiguous, make a contiguous copy on the source device.
         if not src.is_contiguous:
             # FIXME: We can't use a temporary CPU allocation during graph capture,
@@ -15775,6 +15817,11 @@ def copy(
         ):
             raise RuntimeError("Copying to/from Fabric arrays of arrays is not supported")
 
+        # __ctype__() rejects an exact wp.array that is too large; a subclass's own __ctype__() may not
+        if type(src_nc) is not warp.array and isinstance(src_nc, warp.array):
+            warp._src.types._reject_large_subclass(src_nc)
+        if type(dest_nc) is not warp.array and isinstance(dest_nc, warp.array):
+            warp._src.types._reject_large_subclass(dest_nc)
         src_desc = src_nc.__ctype__()
         dst_desc = dest_nc.__ctype__()
         src_ptr = ctypes.pointer(src_desc)
@@ -16133,6 +16180,9 @@ def type_str(t, scalar_override=None):
         return f"FabricArray[{type_str(t.dtype)}]"
     elif warp._src.types.matches_array_class(t, warp.indexedfabricarray):
         return f"IndexedFabricArray[{type_str(t.dtype)}]"
+    elif warp._src.types.matches_array_class(t, warp.largearray):
+        # no exported built-in takes wp.largearray, but code-generation errors name it
+        return f"LargeArray[{type_str(t.dtype)}]"
     elif hasattr(t, "_wp_generic_type_hint_"):
         generic_type = t._wp_generic_type_hint_
 

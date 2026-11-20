@@ -250,6 +250,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
     from warp.tests.test_jet_quat import TestJetQuat
     from warp.tests.test_kernel_cache import TestKernelCache
     from warp.tests.test_large import TestLarge
+    from warp.tests.test_largearray import TestLargeArray, TestLargeArrayAtomics
     from warp.tests.test_launch import TestLaunch
     from warp.tests.test_lerp import TestLerp
     from warp.tests.test_linear_solvers import TestLinearSolvers
@@ -350,6 +351,8 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
         TestApicUtilityAlgorithms,
         TestArithmetic,
         TestArray,
+        TestLargeArray,
+        TestLargeArrayAtomics,
         TestArrayFillCapture,
         TestArrayReduce,
         TestArraySubclass,
@@ -751,6 +754,7 @@ def debug_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader):
     from warp.tests.test_intersect import TestIntersect
     from warp.tests.test_iter import TestIter
     from warp.tests.test_kernel_cache import TestKernelCache
+    from warp.tests.test_largearray import TestLargeArray, TestLargeArrayAtomics
     from warp.tests.test_launch import TestLaunch
     from warp.tests.test_lerp import TestLerp
     from warp.tests.test_logger import TestLogger
@@ -956,6 +960,8 @@ def debug_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader):
         TestApicLoadFromBytes,
         TestApicMesh,
         TestArray,
+        TestLargeArray,
+        TestLargeArrayAtomics,
         TestArrayReduce,
         TestAssertDebug,
         TestAssertModeSwitch,
@@ -1135,6 +1141,7 @@ def llvm_cuda_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoade
         "warp.tests.test_examples.TestTileExamples": [child_process],
         "warp.tests.test_fast_math.TestFastMath": [fast_math],
         "warp.tests.test_grad_customs.TestGradCustoms": [mathdx],
+        "warp.tests.test_largearray.TestLargeArrayAtomics": [no_atomic_bitwise],
         "warp.tests.test_linear_solvers.TestLinearSolvers": [no_shfl_64, no_shfl_up, mathdx],
         "warp.tests.test_map.TestMap": [ulp],
         "warp.tests.test_solve_action.TestSolveAction": [no_shfl_64, no_shfl_up, mathdx],

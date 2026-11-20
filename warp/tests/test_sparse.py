@@ -191,7 +191,12 @@ def test_bsr_from_triplets(test, device):
     )
     test.assertEqual(bsr.nnz, 0)
 
-    # test passing indices with wrong data ty[e]
+    # Exercise the triplet count limit with a view backed by the existing indices.
+    oversized_rows = wp.array(ptr=rows.ptr, shape=(2**31,), strides=(0,), dtype=int, device=device)
+    with test.assertRaisesRegex(ValueError, str(oversized_rows.size)):
+        bsr_set_from_triplets(bsr, oversized_rows, oversized_rows)
+
+    # test passing indices with the wrong data type
     rows = wp.array(rows.numpy().astype(float), dtype=float, device=device)
     cols = wp.array(cols.numpy().astype(float), dtype=float, device=device)
     with test.assertRaisesRegex(
@@ -972,6 +977,17 @@ def make_test_bsr_transpose(block_shape, scalar_type):
         assert _bsr_pruned(bsr_transposed).nnz_sync() == 2
 
         if block_shape == (1, 1):
+            # Reject a host-side upper bound that exceeds the transpose scratch map limit.
+            compact_dest = bsr_diag(wp.array([1.0], dtype=scalar_type, device=device))
+            with mock.patch.object(bsr, "nnz", 2**30):
+                for topology, dest in (("compact", compact_dest), ("padded", bsr_transposed)):
+                    with test.subTest(topology=topology):
+                        shape, offsets = dest.shape, dest.offsets
+                        with test.assertRaisesRegex(ValueError, str(bsr.nnz)):
+                            bsr_set_transpose(dest, bsr, topology=topology)
+                        test.assertEqual(dest.shape, shape)
+                        test.assertIs(dest.offsets, offsets)
+
             diagonal = np.arange(1, nrow + 1, dtype=np.float32)
             aliased = bsr_diag(wp.array(diagonal, dtype=scalar_type, device=device))
             bsr_set_transpose(aliased, 2.0 * aliased)
@@ -2109,6 +2125,27 @@ def test_bsr_alloc(test, device):
 
     reset_capacity = wp.array([0, 2, 1], dtype=int, device=device)
     bsr_set_zero(reserved, topology="padded", row_capacity=reset_capacity)
+
+    limit = 2**31
+    # Fail before a regression can reserve several GiB.
+    with mock.patch.object(wp.get_device(device).get_allocator(), "allocate", side_effect=AssertionError("allocation")):
+        for rows, cols, capacity_args, offending_size in (
+            (limit - 1, 2, {}, limit - 1),
+            (2, limit, {}, limit),
+            (2, 2, {"nnz_capacity": limit}, limit),
+            (2, 2, {"row_capacity": limit // 2}, limit),
+        ):
+            with test.subTest(rows=rows, cols=cols, **capacity_args):
+                with test.assertRaisesRegex(ValueError, str(offending_size)):
+                    bsr_zeros(rows, cols, float, device=device, **capacity_args)
+                with test.assertRaisesRegex(ValueError, str(offending_size)):
+                    bsr_set_zero(reserved, rows, cols, topology="padded", **capacity_args)
+        with test.assertRaisesRegex(ValueError, str(limit)):
+            reserved.notify_nnz_changed(nnz_capacity=limit)
+        with test.assertRaisesRegex(ValueError, str(limit)):
+            BsrTripletMap(capacity=limit, device=device)
+
+    test.assertEqual((reserved.nrow, reserved.ncol), (rows_of_blocks, cols_of_blocks))
     test.assertEqual(reserved.nnz_sync(), 3)
     np.testing.assert_array_equal(reserved.offsets.numpy(), np.array([0, 0, 2, 3], dtype=np.int32))
     np.testing.assert_array_equal(reserved.row_counts.numpy(), np.zeros(rows_of_blocks, dtype=np.int32))

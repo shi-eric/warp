@@ -40,8 +40,14 @@ from warp._src.types import (
     indexedarray,
     int32,
     is_array,
+    largearray,
+    matches_array_class,
+    strip_reference,
+    type_is_float,
     type_is_int,
+    type_is_struct,
     type_repr,
+    type_scalar_type,
     type_size_in_bytes,
 )
 from warp.config import DeterministicMode
@@ -70,6 +76,65 @@ def _direct_access_error(target_label: str, operation: str) -> WarpDeterminismEr
         f"Deterministic mode cannot compile this kernel. Cause: array {target_label!r} receives deterministic atomic "
         f"updates and is also {operation}. Warp would change the operation order. Fix: use separate input and output "
         "arrays, or split the direct access and atomic update into separate kernel launches."
+    )
+
+
+def _largearray_target_error(target_label: str, operation: str, backward_only: bool = False) -> WarpDeterminismError:
+    """Return the error for an unsupported deterministic update to a ``wp.largearray``.
+
+    The deferred-update path addresses destinations through ``array_t`` strides and a 32-bit
+    element count, which do not describe a ``wp.largearray``. ``backward_only`` marks an update
+    that only the backward pass performs, which ``enable_backward=False`` avoids.
+    """
+    if backward_only:
+        fix = (
+            "use a wp.array parameter for this array, disable deterministic mode for this kernel, "
+            "or set enable_backward=False for this module."
+        )
+    else:
+        fix = "use a wp.array parameter for this array, or disable deterministic mode for this kernel."
+    return WarpDeterminismError(
+        f"Deterministic mode cannot compile this kernel. Cause: array {target_label!r} is a wp.largearray and "
+        f"receives {operation}, which deterministic mode does not support for wp.largearray parameters. Fix: {fix}"
+    )
+
+
+def _reject_largearray_atomic(array_type, array_var, operation: str) -> None:
+    """Reject a ``wp.largearray`` as the destination of an atomic in deterministic mode."""
+    if not matches_array_class(array_type, largearray):
+        return
+
+    label = array_var.label
+    target_info = _deterministic_target_info(array_var)
+    if target_info is not None:
+        root_label, attr_path, _, is_adjoint = target_info
+        label = target_label(root_label, attr_path)
+        if is_adjoint:
+            label = f"adj_{label}"
+
+    raise _largearray_target_error(label, f"wp.{operation}() updates")
+
+
+def _has_floating_point_adjoint(dtype) -> bool:
+    """Check for floating-point accumulation, including field-wise struct adjoints."""
+    if type_is_struct(dtype):
+        return any(_has_floating_point_adjoint(field.type) for field in dtype.vars.values())
+    return type_is_float(type_scalar_type(dtype))
+
+
+def _reject_largearray_adjoint_target(adj, target_label: str) -> None:
+    """Reject a ``wp.largearray`` that receives deferred gradient updates, if the adjoint is emitted.
+
+    A kernel built without its backward pass still generates reverse statements, so the error
+    only applies when the adjoint is emitted. The module builder raises it for a kernel with the
+    backward pass enabled, and for a function once it knows whether the function's adjoint is used.
+    """
+    builder = adj.builder
+    # builds without a module builder only infer types, and their code is not compiled
+    if builder is None or (builder._is_kernel(adj) and not adj.used_by_backward_kernel):
+        return
+    builder.adjoint_unsupported(
+        adj, _largearray_target_error(target_label, "gradient accumulation", backward_only=True)
     )
 
 
@@ -539,8 +604,15 @@ class DeterministicCodegen:
             raise WarpDeterminismError(str(e)) from e
 
     def emit_atomic_call(self, func, bound_args, return_type, output, output_list, *, return_value_used: bool):
-        """Emit deterministic atomic lowering when ``func`` is intercepted."""
-        if self.enabled and func.is_builtin() and func.key in _DET_INTERCEPTABLE_ATOMICS:
+        """Validate the atomic target and emit deterministic lowering for intercepted operations."""
+        if not (self.enabled and func.is_builtin()):
+            return None
+
+        intercepted = func.key in _DET_INTERCEPTABLE_ATOMICS
+        if intercepted or func.key in _DET_UNINTERCEPTED_SIDE_EFFECT_ATOMICS:
+            _reject_largearray_atomic(func.input_types["arr"], bound_args["arr"], func.key)
+
+        if intercepted:
             return emit_deterministic_atomic(
                 self.adj,
                 func,
@@ -764,9 +836,13 @@ class DeterministicCodegen:
                 return fallback_call
 
             value_dtype = arr_type.dtype
-            scalar_dtype = value_dtype
-            if hasattr(scalar_dtype, "_wp_scalar_type_"):
-                scalar_dtype = scalar_dtype._wp_scalar_type_
+            if matches_array_class(arr_type, largearray):
+                if _has_floating_point_adjoint(value_dtype):
+                    label = f"adj_{target_label(target_root_label, target_attr_path)}"
+                    _reject_largearray_adjoint_target(self.adj, label)
+                return fallback_call
+
+            scalar_dtype = type_scalar_type(value_dtype)
             if scalar_dtype not in float_types:
                 return fallback_call
 
@@ -838,7 +914,10 @@ class DeterministicCodegen:
             ``True`` when deterministic scatter code was emitted, or ``False``
             when the caller should use its normal atomic lowering.
         """
-        if not self.enabled or operation not in ("add", "sub"):
+        if not self.enabled:
+            return False
+        _reject_largearray_atomic(strip_reference(slot_root.type), slot_root, f"atomic_{operation}")
+        if operation not in ("add", "sub"):
             return False
 
         from warp._src.codegen import Var  # noqa: PLC0415
