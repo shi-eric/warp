@@ -15,11 +15,13 @@ import warp as wp
 import warp._src.utils
 from warp._src import sparse_multi_rhs as _multi_rhs
 from warp._src.types import (
+    ARRAY_MAX_EXTENT,
     Array,
     Cols,
     Rows,
     Scalar,
     Vector,
+    check_array_shape,
     is_array,
     scalar_types,
     type_is_matrix,
@@ -139,6 +141,7 @@ class BsrTripletMap:
 
     @staticmethod
     def _allocate_storage(capacity: int, device) -> tuple[wp.array, wp.array, wp.array]:
+        check_array_shape((capacity,))
         return tuple(wp.empty(shape=(capacity,), dtype=wp.int32, device=device) for _ in range(3))
 
     @property
@@ -473,7 +476,7 @@ class BsrMatrix(Generic[_BlockType]):
             if nnz_capacity is None:
                 self.nnz_sync()
             else:
-                self.nnz = nnz_capacity
+                nnz = nnz_capacity
 
         _bsr_ensure_fits(self, nnz=nnz, capacity=nnz_capacity)
 
@@ -684,6 +687,50 @@ def _bsr_row_count(offsets: wp.array[int], row_counts: wp.array[int], row: int) 
     return _bsr_row_end(offsets, row_counts, row) - offsets[row]
 
 
+def _validate_bsr_shape(nrow: int, ncol: int) -> None:
+    # Each row needs a starting offset, and the offsets array ends with a sentinel.
+    if not 0 <= nrow < ARRAY_MAX_EXTENT:
+        raise ValueError(f"BSR row count must be between 0 and {ARRAY_MAX_EXTENT - 1}, got {nrow}")
+    if not 0 <= ncol <= ARRAY_MAX_EXTENT:
+        raise ValueError(f"BSR column count must be between 0 and {ARRAY_MAX_EXTENT}, got {ncol}")
+
+
+def _validate_bsr_zero_capacity(
+    nrow: int,
+    device: wp.DeviceLike,
+    topology: Literal["compact", "padded"],
+    row_capacity: int | Array[int] | None,
+    nnz_capacity: int | None,
+) -> tuple[int | Array[int] | None, int | None]:
+    if nnz_capacity is not None:
+        nnz_capacity = int(nnz_capacity)
+        check_array_shape((nnz_capacity,))
+
+    if row_capacity is not None:
+        if topology != "padded":
+            raise ValueError("row_capacity requires topology='padded'")
+
+        if is_array(row_capacity):
+            if row_capacity.ndim != 1 or row_capacity.shape[0] != nrow:
+                raise ValueError(f"row_capacity array must have shape ({nrow},), got {row_capacity.shape}")
+            if row_capacity.dtype != wp.int32:
+                raise TypeError("row_capacity array must have dtype int32")
+            device = wp.get_device(device)
+            if device != row_capacity.device:
+                raise ValueError(
+                    f"row_capacity array must reside on the destination matrix device, got {row_capacity.device} and {device}"
+                )
+        else:
+            row_capacity = int(row_capacity)
+            check_array_shape((row_capacity,))
+            nnz = nrow * row_capacity
+            check_array_shape((nnz,))
+            if nnz_capacity is not None and nnz_capacity < nnz:
+                raise ValueError(f"capacity must be at least nnz, got {nnz_capacity} and {nnz}")
+
+    return row_capacity, nnz_capacity
+
+
 def _bsr_set_zero_topology(
     bsr: BsrMatrix,
     topology: Literal["compact", "padded"],
@@ -691,29 +738,6 @@ def _bsr_set_zero_topology(
     nnz_capacity: int | None,
     preserve_row_capacity: bool = False,
 ) -> None:
-
-    if nnz_capacity is not None:
-        nnz_capacity = int(nnz_capacity)
-        if nnz_capacity < 0:
-            raise ValueError("nnz_capacity must be nonnegative")
-
-    if row_capacity is not None:
-        if topology != "padded":
-            raise ValueError("row_capacity requires topology='padded'")
-
-        if is_array(row_capacity):
-            if row_capacity.ndim != 1 or row_capacity.shape[0] != bsr.nrow:
-                raise ValueError(f"row_capacity array must have shape ({bsr.nrow},), got {row_capacity.shape}")
-            if row_capacity.dtype != wp.int32:
-                raise TypeError("row_capacity array must have dtype int32")
-            if bsr.device != row_capacity.device:
-                raise ValueError(
-                    f"row_capacity array must reside on the destination matrix device, got {row_capacity.device} and {bsr.device}"
-                )
-        else:
-            row_capacity = int(row_capacity)
-            if row_capacity < 0:
-                raise ValueError("row_capacity must be nonnegative")
 
     if topology == "padded":
         if row_capacity is not None:
@@ -760,6 +784,9 @@ def bsr_zeros(
 ) -> BsrMatrix:
     """Construct and return an empty BSR or CSR matrix with the given shape.
 
+    Sparse indices are signed 32-bit integers. The offsets array (one entry per row
+    plus a final entry) and the block storage can each hold up to ``2**31 - 1`` entries.
+
     Args:
         rows_of_blocks: Number of rows of blocks.
         cols_of_blocks: Number of columns of blocks.
@@ -788,10 +815,12 @@ def bsr_zeros(
     elif topology not in ("compact", "padded"):
         raise ValueError(f"Unsupported topology policy: {topology}")
 
+    nrow, ncol = int(rows_of_blocks), int(cols_of_blocks)
+    _validate_bsr_shape(nrow, ncol)
+    row_capacity, nnz_capacity = _validate_bsr_zero_capacity(nrow, device, topology, row_capacity, nnz_capacity)
     bsr = bsr_matrix_t(block_type)()
-
-    bsr.nrow = int(rows_of_blocks)
-    bsr.ncol = int(cols_of_blocks)
+    bsr.nrow = nrow
+    bsr.ncol = ncol
     bsr.nnz = 0
     bsr.offsets = wp.empty(shape=(bsr.nrow + 1,), dtype=int, device=device)
     bsr.columns = wp.empty(shape=(0,), dtype=int, device=device)
@@ -811,13 +840,13 @@ def _bsr_resize(
     old_nrow = bsr.nrow
     old_offsets = bsr.offsets
 
-    if rows_of_blocks is not None:
-        bsr.nrow = int(rows_of_blocks)
-    if cols_of_blocks is not None:
-        bsr.ncol = int(cols_of_blocks)
-
-    if bsr.offsets.size < bsr.nrow + 1:
-        bsr.offsets = wp.empty(shape=(bsr.nrow + 1,), dtype=int, device=bsr.offsets.device)
+    nrow = old_nrow if rows_of_blocks is None else int(rows_of_blocks)
+    ncol = bsr.ncol if cols_of_blocks is None else int(cols_of_blocks)
+    _validate_bsr_shape(nrow, ncol)
+    if bsr.offsets.size < nrow + 1:
+        bsr.offsets = wp.empty(shape=(nrow + 1,), dtype=int, device=bsr.offsets.device)
+    bsr.nrow = nrow
+    bsr.ncol = ncol
 
     if preserve_offsets and bsr.nrow > old_nrow:
         wp.copy(dest=bsr.offsets, src=old_offsets, count=old_nrow + 1)
@@ -858,20 +887,21 @@ def _bsr_ensure_fits(bsr: BsrMatrix, nnz: int | None = None, capacity: int | Non
     if nnz is None:
         nnz = bsr.nnz
     else:
-        # update nnz upper bound
-        bsr.nnz = int(nnz)
+        nnz = int(nnz)
 
     if capacity is None:
         capacity = nnz
     elif capacity < nnz:
         raise ValueError(f"capacity must be at least nnz, got {capacity} and {nnz}")
 
+    check_array_shape((capacity,))
     if bsr.columns.size < capacity:
         bsr.columns = wp.empty(shape=(capacity,), dtype=int, device=bsr.columns.device)
     if bsr.values.size < capacity:
         bsr.values = wp.empty(
             shape=(capacity,), dtype=bsr.values.dtype, device=bsr.values.device, requires_grad=bsr.values.requires_grad
         )
+    bsr.nnz = nnz
 
 
 def bsr_set_zero(
@@ -915,6 +945,8 @@ def bsr_set_zero(
         return
 
     preserve_row_capacity = topology == "padded" and row_capacity is None
+    nrow = bsr.nrow if rows_of_blocks is None else int(rows_of_blocks)
+    row_capacity, nnz_capacity = _validate_bsr_zero_capacity(nrow, bsr.device, topology, row_capacity, nnz_capacity)
     _bsr_resize(bsr, rows_of_blocks, cols_of_blocks, preserve_offsets=preserve_row_capacity)
 
     _bsr_set_zero_topology(bsr, topology, row_capacity, nnz_capacity, preserve_row_capacity=preserve_row_capacity)
@@ -1527,6 +1559,10 @@ def bsr_set_from_triplets(
             raise ValueError("Values array must be contiguous")
 
     nnz = rows.shape[0]
+    # The triplet count goes to native code as a C int. ``columns`` and ``values`` have the same
+    # length as ``rows`` (checked above) and ``count`` has one element, so this covers all four.
+    if nnz > ARRAY_MAX_EXTENT:
+        raise wp._src.types.large_array_error(rows, "wp.sparse.bsr_set_from_triplets()")
     if nnz == 0:
         bsr_set_zero(dest, topology=topology)
         if mapping is not None:
@@ -2656,6 +2692,7 @@ def bsr_assign(
                 f"Incompatible destination matrix size, expected ({dest_nrow}, {dest_ncol}), got ({dest.nrow}, {dest.ncol})"
             )
     else:
+        check_array_shape((nnz_alloc,))
         _bsr_resize(dest, rows_of_blocks=dest_nrow, cols_of_blocks=dest_ncol)
 
     if dest == src and not masked:
@@ -2913,6 +2950,14 @@ def _bsr_transpose_values(
     transposed_bsr_values[block, i, j] = bsr_values[src_block, j, i] * scale
 
 
+def _check_transpose_nnz(nnz: int) -> None:
+    """Raise if the transpose scratch map of ``2 * nnz`` C ints would not fit the native int indexing."""
+    if 2 * nnz > ARRAY_MAX_EXTENT:
+        raise ValueError(
+            f"bsr_set_transpose() supports matrices with at most {ARRAY_MAX_EXTENT // 2} non-zero blocks, got {nnz}"
+        )
+
+
 def bsr_set_transpose(
     dest: BsrMatrix[BlockType[Cols, Rows, Scalar]],
     src: BsrMatrixOrExpression[BlockType[Rows, Cols, Scalar]],
@@ -2953,17 +2998,18 @@ def bsr_set_transpose(
         raise ValueError(f"Destination block shape must be {transpose_block_shape}, got {dest.block_shape}")
 
     if topology == "padded":
-        status = dest._ensure_status()
         if dest.nrow != src.ncol or dest.ncol != src.nrow:
             raise ValueError(
                 f"Destination matrix must have {src.ncol} rows and {src.nrow} columns, got {dest.nrow} and {dest.ncol}"
             )
 
         nnz = src.nnz
+        _check_transpose_nnz(nnz)
         if nnz == 0:
             bsr_set_zero(dest, topology="padded")
             return
 
+        status = dest._ensure_status()
         _bsr_ensure_independent_row_counts(dest)
 
         from warp._src.context import _get_apic_capture_for_device, runtime  # noqa: PLC0415
@@ -3045,9 +3091,10 @@ def bsr_set_transpose(
         block_index_map = None
         dest.values.zero_()
     else:
+        nnz = src.nnz
+        _check_transpose_nnz(nnz)
         _bsr_resize(dest, rows_of_blocks=src.ncol, cols_of_blocks=src.nrow)
 
-        nnz = src.nnz
         if nnz == 0:
             bsr_set_zero(dest)
             return
@@ -3598,6 +3645,7 @@ class bsr_axpy_work_arrays:
         self._old_x_values = None
 
     def _allocate(self, device, y: BsrMatrix, sum_nnz: int):
+        check_array_shape((sum_nnz,))
         if self.device != device:
             self._reset(device)
 
@@ -4273,6 +4321,7 @@ class bsr_mm_work_arrays:
         self._mm_nnz = 0
 
     def _allocate_stage_1(self, device, x_nnz: int, z: BsrMatrix, beta: float, z_aliasing: bool):
+        check_array_shape((x_nnz + 1,))
         if self.device != device:
             self._reset(device)
 
@@ -4318,6 +4367,7 @@ class bsr_mm_work_arrays:
 
     def _allocate_stage_2(self, mm_nnz: int):
         # Allocations that depend on unmerged nnz estimate
+        check_array_shape((mm_nnz,))
         self._mm_nnz = mm_nnz
         if self._mm_rows is None or self._mm_rows.size < mm_nnz:
             self._mm_rows = wp.empty(shape=(mm_nnz,), dtype=int, device=self.device)
@@ -5676,6 +5726,7 @@ def _bsr_mv_batch(A, x, y, alpha, beta, transpose, work_buffer, tile_size, algor
         raise ValueError(f"tile_size applies to algorithm='loop', not {algorithm!r}")
     needed = _multi_rhs.scratch_size(algorithm, A, count)
     if work_buffer is None:
+        check_array_shape((needed,))
         work_buffer = wp.empty(needed, dtype=A.scalar_type, device=device)
     elif (
         work_buffer.ndim != 1

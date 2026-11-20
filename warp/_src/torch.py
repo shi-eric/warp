@@ -253,6 +253,9 @@ def from_torch(
         shape = tuple(shape[:-dtype_dims]) or (1,)
         strides = tuple(strides[:-dtype_dims]) or (ctype_size,)
 
+    if return_ctype:
+        warp._src.types.check_descriptor_shape(shape)
+
     # gradient
     # - if return_ctype is False, we set `grad` to a wp.array or None
     # - if return_ctype is True, we set `grad_ptr` and set `grad` as the owner (wp.array or torch.Tensor)
