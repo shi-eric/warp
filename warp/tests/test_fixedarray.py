@@ -471,7 +471,19 @@ def test_fixedarray_array_polymorphism():
     wp.expect_eq(result_vec3, wp.vec3f(1.0, 2.0, 3.0))
 
 
+@wp.kernel(module="unique")
+def _oversized_stack_array(out: wp.array[wp.int8]):
+    values = wp.empty(4294967297, dtype=wp.int8)
+    values[0] = wp.int8(1)
+    out[0] = values[0]
+
+
 class TestFixedArray(unittest.TestCase):
+    def test_oversized_stack_array(self):
+        out = wp.empty(1, dtype=wp.int8, device="cpu")
+        with self.assertRaisesRegex(ValueError, "Array shapes must not exceed.*signed 32-bit integer"):
+            wp.launch(_oversized_stack_array, dim=1, outputs=[out], device="cpu")
+
     # CPU only: on CUDA, atomic adds to the stack-allocated adjoint trap.
     def test_zeros_grad(self):
         x = wp.array([3.0], dtype=float, device="cpu", requires_grad=True)
