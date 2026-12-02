@@ -40,6 +40,7 @@ except ImportError:
 # The following variables are NVIDIA Modifications
 START_DIRECTORY = os.path.join(os.path.dirname(__file__), "..")  # The directory to start test discovery
 _DEFAULT_TIMEOUT = 3600  # Default for --timeout, in seconds
+_POOL_BROKEN = "process pool broken"  # Reason for suites cut off by a worker that exited unexpectedly
 _WARP_CACHE_PATH_ENV = "WARP_CACHE_PATH"
 
 
@@ -289,8 +290,11 @@ def main(argv=None):
 
             # NVIDIA Modification: added concurrent.futures with crash handling and per-suite isolated fallback
             results = []
-            parallel_failed = False
-            parallel_fail_reason = "unknown"
+            # Suites without a result, as (suite, reason) pairs (NVIDIA Modification)
+            crashed = []
+            futures = []
+            timed_out = set()
+            pool_error = None
 
             try:
                 executor_options = {}
@@ -305,62 +309,69 @@ def main(argv=None):
                     **executor_options,
                 ) as executor:
                     test_manager = ParallelTestManager(manager, args, temp_dir)
-                    # Iterate results explicitly so we can report which suite timed out
+                    # Wait on every suite rather than iterating results in submission
+                    # order, so a crash or timeout does not discard the results of
+                    # suites that already finished.
                     try:
-                        for result in executor.map(test_manager.run_tests, test_suites, timeout=args.timeout):
-                            results.append(result)
-                    except concurrent.futures.TimeoutError:
-                        _kill_process_pool(executor)
+                        deadline = time.monotonic() + args.timeout
+                        for suite in test_suites:
+                            futures.append(executor.submit(test_manager.run_tests, suite))
+                        _, timed_out = concurrent.futures.wait(futures, timeout=max(0, deadline - time.monotonic()))
+                    except KeyboardInterrupt:
+                        executor.shutdown(cancel_futures=True)
                         raise
 
-            except concurrent.futures.TimeoutError:
-                pending_index = len(results)
-                total = len(test_suites)
-                suite_name = _get_suite_name(test_suites[pending_index]) if pending_index < total else "unknown"
-                print(
-                    f"Warning: Parallel execution timed out (total timeout={args.timeout}s). "
-                    f"Next pending result was suite "
-                    f"{pending_index + 1}/{total} ({suite_name}), "
-                    f"but a different suite may be the actual blocker.",
-                    file=sys.stderr,
-                )
-                parallel_failed = True
-                parallel_fail_reason = "timed out"
-            except BrokenProcessPool:
-                print("Warning: Process pool broken during parallel execution.", file=sys.stderr)
-                parallel_failed = True
-                parallel_fail_reason = "process pool broken"
+                    if timed_out:
+                        _kill_process_pool(executor)
             except Exception as e:
                 # Handle other pool-level exceptions
                 print(f"Warning: Process pool error: {e}.", file=sys.stderr)
-                parallel_failed = True
-                parallel_fail_reason = str(e)
+                pool_error = f"process pool error: {e}"
+
+            # Leaving the executor context waited for every future that was not
+            # killed, so each one below is done or timed out.
+            for i, suite in enumerate(test_suites):
+                future = futures[i] if i < len(futures) else None
+                if future in timed_out:
+                    crashed.append((suite, f"timed out (total timeout={args.timeout}s)"))
+                elif future is None or future.cancelled():
+                    crashed.append((suite, pool_error or "not run"))
+                else:
+                    try:
+                        results.append(future.result())
+                    except BrokenProcessPool:
+                        crashed.append((suite, _POOL_BROKEN))
+                    except Exception as e:
+                        crashed.append((suite, f"process pool error: {e}"))
+
+            if crashed:
+                reasons = "; ".join(dict.fromkeys(reason for _, reason in crashed))
+                print(
+                    f"Warning: Parallel execution failed: {reasons}. "
+                    f"{len(results)}/{len(test_suites)} suites finished.",
+                    file=sys.stderr,
+                )
 
             # When parallel execution fails, either fail loudly with a partial
             # report (default) or re-run each suite in an isolated single-process
             # pool to salvage results (opt-in via --fallback-on-crash).
-            if parallel_failed and not args.fallback_on_crash:
-                # Keep the results collected before the failure, mark the remaining
-                # suites as crashed without re-running them, and fall through to the
-                # normal report (which exits non-zero because of the crash errors).
-                completed = len(results)
-                pending = test_suites[completed:]
+            if crashed and not args.fallback_on_crash:
+                # Keep the results of the suites that finished and fall through to
+                # the normal report, which lists the unfinished suites and exits
+                # non-zero.
+                unfinished = (
+                    "The unfinished suite is" if len(crashed) == 1 else f"The {len(crashed)} unfinished suites are"
+                )
                 print(
-                    f"Warning: Parallel execution failed ({parallel_fail_reason}). "
-                    f"{completed}/{len(test_suites)} suites completed before the failure; "
-                    f"marking the remaining {len(pending)} as crashed (some may have passed "
-                    f"but cannot be confirmed after the failure). Pass --fallback-on-crash "
-                    f"to re-run all suites in isolated single-process mode.",
+                    f"{unfinished} listed after the test results. Pass "
+                    f"--fallback-on-crash to re-run all suites in isolated single-process mode.",
                     file=sys.stderr,
                 )
-                for suite in pending:
-                    results.append(
-                        create_crash_result(suite, reason=f"Parallel execution failed: {parallel_fail_reason}")
-                    )
-            elif parallel_failed:
+            elif crashed:
                 print("Running all tests in isolated single-process mode...", file=sys.stderr)
                 # Run all test suites in isolated single-process pools
                 results = []
+                crashed = []
                 fallback_manager = ParallelTestManager(manager, args, temp_dir)
                 for i, suite in enumerate(test_suites):
                     try:
@@ -382,31 +393,25 @@ def main(argv=None):
                                     f"Warning: Isolated test suite {i + 1}/{len(test_suites)} ({suite_name}) timed out (timeout={args.timeout}s). Marking tests as crashed.",
                                     file=sys.stderr,
                                 )
-                                crash_result = create_crash_result(
-                                    suite, reason=f"Process timed out (timeout={args.timeout}s)"
-                                )
-                                results.append(crash_result)
+                                crashed.append((suite, f"timed out (timeout={args.timeout}s)"))
                             except BrokenProcessPool:
                                 print(
                                     f"Warning: Process crashed or was terminated unexpectedly in isolated execution for test suite {i + 1}/{len(test_suites)}. Marking tests as crashed.",
                                     file=sys.stderr,
                                 )
-                                crash_result = create_crash_result(suite)
-                                results.append(crash_result)
+                                crashed.append((suite, _POOL_BROKEN))
                             except Exception as e:
                                 print(
                                     f"Warning: Error in isolated test suite {i + 1}/{len(test_suites)}: {e}. Marking tests as crashed.",
                                     file=sys.stderr,
                                 )
-                                error_result = create_crash_result(suite)
-                                results.append(error_result)
+                                crashed.append((suite, f"process pool error: {e}"))
                     except Exception as e:
                         print(
                             f"Warning: Failed to create isolated process for test suite {i + 1}/{len(test_suites)}: {e}. Marking tests as crashed.",
                             file=sys.stderr,
                         )
-                        error_result = create_crash_result(suite)
-                        results.append(error_result)
+                        crashed.append((suite, f"process pool error: {e}"))
         else:
             # This entire path is an NVIDIA Modification
 
@@ -426,6 +431,7 @@ def main(argv=None):
             with multiprocessing.Manager() as manager:
                 test_manager = ParallelTestManager(manager, args, temp_dir)
                 results = [test_manager.run_tests(discover_suite)]
+            crashed = []
 
         stop_time = time.perf_counter()
         test_duration = stop_time - start_time
@@ -446,7 +452,14 @@ def main(argv=None):
             expected_failures += result[4]
             unexpected_successes += result[5]
             test_records += result[6]  # NVIDIA Modification
-        is_success = not (errors or failures or unexpected_successes)
+        # Tests in suites that did not finish get a JUnit error record each but
+        # are counted apart from real errors (NVIDIA Modification)
+        crashed_tests = 0
+        for suite, reason in crashed:
+            records = create_crash_records(suite, reason)
+            crashed_tests += len(records)
+            test_records += records
+        is_success = not (errors or failures or unexpected_successes or crashed)
 
         # Compute test info
         infos = []
@@ -454,6 +467,8 @@ def main(argv=None):
             infos.append(f"failures={len(failures)}")
         if errors:
             infos.append(f"errors={len(errors)}")
+        if crashed:
+            infos.append(f"crashed={crashed_tests}")
         if skipped:
             infos.append(f"skipped={skipped}")
         if expected_failures:
@@ -462,12 +477,13 @@ def main(argv=None):
             infos.append(f"unexpected successes={unexpected_successes}")
 
         # Report test errors
-        if errors or failures:
+        if errors or failures or crashed:
             print(file=sys.stderr)
             for error in errors:
                 print(error, file=sys.stderr)
             for failure in failures:
                 print(failure, file=sys.stderr)
+            print_crash_report(crashed, args.verbose)
         elif args.verbose > 0:
             print(file=sys.stderr)
 
@@ -482,9 +498,9 @@ def main(argv=None):
             write_junit_results(
                 args.junit_report_xml,
                 test_records,
-                tests_run,
+                tests_run + crashed_tests,
                 len(failures) + unexpected_successes,
-                len(errors),
+                len(errors) + crashed_tests,
                 skipped,
                 test_duration,
             )
@@ -494,7 +510,7 @@ def main(argv=None):
         # 256 would otherwise exit 0 and report a failed run as success. The
         # `not is_success` guard guarantees the count is at least 1.
         if not is_success:
-            parser.exit(status=min(255, len(errors) + len(failures) + unexpected_successes))
+            parser.exit(status=min(255, len(errors) + len(failures) + unexpected_successes + crashed_tests))
 
         # Coverage?
         if args.coverage:
@@ -584,6 +600,22 @@ def _get_suite_name(test_suite):
     return type(first_test).__name__ if first_test is not None else "unknown"
 
 
+def _get_suite_path(test_suite):
+    """Return the suite's class path, module path, or discovery failure test ID.
+
+    This entire function is an NVIDIA modification.
+    """
+    classes = {type(test) for test in _iter_test_cases(test_suite)}
+    if not classes:
+        return "unknown"
+    if len(classes) == 1:
+        cls = classes.pop()
+        if cls is unittest.loader._FailedTest:
+            return next(_iter_test_cases(test_suite)).id()
+        return f"{cls.__module__}.{cls.__qualname__}"
+    return next(iter(classes)).__module__
+
+
 # Iterate test cases (methods)
 def _iter_test_cases(test_suite):
     if isinstance(test_suite, unittest.TestCase):
@@ -593,33 +625,53 @@ def _iter_test_cases(test_suite):
             yield from _iter_test_cases(suite)
 
 
-def create_crash_result(test_suite, reason="Process crashed or was terminated unexpectedly"):
-    """Create a result indicating the process failed while running this test suite.
+def create_crash_records(test_suite, reason):
+    """Create a JUnit error record for each test in a suite that did not finish.
 
     This entire function is an NVIDIA modification.
     """
-    test_count = test_suite.countTestCases()
-    crash_errors = []
-    crash_test_records = []
+    # Which test in the suite caused the failure is unknown, and tests that
+    # finished before it have no results either.
+    message = f"Test suite did not finish ({reason}); this test's outcome is unknown"
+    return [
+        (test.__class__.__name__, test._testMethodName, 0.0, "ERROR", message, message)
+        for test in _iter_test_cases(test_suite)
+    ]
 
-    # Create error entries for each test in the suite
-    # Note: We don't know which specific test caused the failure, just that the process failed
-    for test in _iter_test_cases(test_suite):
-        error_msg = f"{reason} while running this test suite (unknown which test caused the failure): {test}"
-        crash_errors.append(
-            "\n".join(
-                [
-                    unittest.TextTestResult.separator1,
-                    str(test),
-                    unittest.TextTestResult.separator2,
-                    error_msg,
-                ]
-            )
+
+def print_crash_report(crashed, verbose):
+    """Print one line per test suite that did not finish, grouped by reason.
+
+    This entire function is an NVIDIA modification.
+    """
+    by_reason = {}
+    for suite, reason in crashed:
+        by_reason.setdefault(reason, []).append(suite)
+
+    for reason, suites in by_reason.items():
+        test_count = sum(suite.countTestCases() for suite in suites)
+        suite_noun = "suite" if len(suites) == 1 else "suites"
+        test_noun = "test" if test_count == 1 else "tests"
+        print(unittest.TextTestResult.separator1, file=sys.stderr)
+        print(
+            f"CRASHED: {len(suites)} {suite_noun} ({test_count} {test_noun}) did not finish: {reason}",
+            file=sys.stderr,
         )
-        crash_test_records.append((test.__class__.__name__, test._testMethodName, 0.0, "ERROR", error_msg, error_msg))
-
-    # Return the same format as run_tests: (test_count, errors, failures, skipped, expected_failures, unexpected_successes, test_records)
-    return (test_count, crash_errors, [], 0, 0, 0, crash_test_records)
+        if reason == _POOL_BROKEN:
+            print(
+                "A test process exited unexpectedly. Its own output, such as a "
+                '"Fatal Python error" or "Windows fatal exception" traceback, appears earlier in the log.',
+                file=sys.stderr,
+            )
+        elif reason.startswith("timed out") and verbose > 1:
+            print(
+                "One of the tests that printed a start line but no result is the likely cause.",
+                file=sys.stderr,
+            )
+        print(unittest.TextTestResult.separator2, file=sys.stderr)
+        for suite in suites:
+            count = suite.countTestCases()
+            print(f"{_get_suite_path(suite)} ({count} {'test' if count == 1 else 'tests'})", file=sys.stderr)
 
 
 class ParallelTestManager:
