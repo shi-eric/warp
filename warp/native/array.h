@@ -838,6 +838,18 @@ template <typename T> CUDA_CALLABLE inline array_t<T> view(array_t<T>& src, int 
 }
 
 
+// Preserve the index conversion used by the generic slice view.
+template <typename T> CUDA_CALLABLE inline array_t<T> view(array_t<T>& src, int64 i, int64 j)
+{
+    return view(src, static_cast<int>(i), static_cast<int>(j));
+}
+
+template <typename T> CUDA_CALLABLE inline array_t<T> view(array_t<T>& src, int64 i, int64 j, int64 k)
+{
+    return view(src, static_cast<int>(i), static_cast<int>(j), static_cast<int>(k));
+}
+
+
 CUDA_CALLABLE inline slice_t view_arg_as_slice(int index) { return { index, index, 1 }; }
 
 CUDA_CALLABLE inline slice_t view_arg_as_slice(const slice_t& slice) { return slice; }
