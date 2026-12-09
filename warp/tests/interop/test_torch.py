@@ -1420,11 +1420,16 @@ class TestTorch(unittest.TestCase):
         except Exception as error:
             self.skipTest(f"Torch is unavailable: {error}")
 
-        # Expand one element without allocating storage for the full shape.
-        tensor = torch.empty(1, device="cpu").expand(2**31)
-        with self.assertRaisesRegex(ValueError, "The 32-bit array descriptor"):
+        element = torch.empty(1, dtype=torch.float32, device="cpu")
+        tensor = torch.as_strided(element, (2**31,), (0,))
+        with self.assertRaisesRegex(ValueError, "got 2147483648 in dimension 0"):
             wp.from_torch(tensor, requires_grad=True, return_ctype=True)
         self.assertIsNone(tensor.grad)
+
+        singleton = torch.as_strided(element, (1,), (2**30 + 1,))
+        descriptor = wp.from_torch(singleton, requires_grad=True, return_ctype=True)
+        self.assertEqual(descriptor.strides[0], 4)
+        self.assertEqual(descriptor.grad, singleton.grad.data_ptr())
 
 
 try:

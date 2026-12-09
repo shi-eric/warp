@@ -92,7 +92,8 @@ Arrays
     :meth:`array.zero_() <warp.array.zero_>` on a non-contiguous array, such as a strided view. Contiguous arrays are
     copied and filled as flat memory, whatever their strides.
   * :func:`wp.utils.array_sum() <warp.utils.array_sum>` and :func:`wp.utils.array_inner() <warp.utils.array_inner>`
-    with ``axis``, when the stride along that axis is too large.
+    when a reduction over multiple elements uses a stride outside this range. This includes strided
+    one-dimensional reductions with ``axis=None``.
   * :func:`wp.utils.array_scan() <warp.utils.array_scan>` on a non-contiguous array.
 * There is currently no dedicated complex scalar type.
 * ``wp.config.launch_array_access_mode = wp.config.LaunchArrayAccessMode.CHECKED``

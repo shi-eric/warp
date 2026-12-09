@@ -10,14 +10,14 @@ void scan_host(
     const T* values_in, T* values_out, int n, int in_byte_stride, int out_byte_stride, int type_length, bool inclusive
 )
 {
-    assert((in_byte_stride % sizeof(T)) == 0);
-    assert((out_byte_stride % sizeof(T)) == 0);
+    assert((in_byte_stride % int(sizeof(T))) == 0);
+    assert((out_byte_stride % int(sizeof(T))) == 0);
 
     if (n <= 0)
         return;
 
-    const int in_stride = in_byte_stride / sizeof(T);
-    const int out_stride = out_byte_stride / sizeof(T);
+    const int64_t in_stride = in_byte_stride / int(sizeof(T));
+    const int64_t out_stride = out_byte_stride / int(sizeof(T));
 
     for (int k = 0; k < type_length; ++k) {
         T sum = T(0);

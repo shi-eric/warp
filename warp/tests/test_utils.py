@@ -304,10 +304,10 @@ def test_array_scan_temp_storage_size(test, device):
             wp.utils.array_scan_temp_storage_size(1000, dtype, device),
         )
 
-    with test.assertRaisesRegex(ValueError, r"count must be in the range"):
+    with test.assertRaisesRegex(ValueError, r"count must be non-negative"):
         wp.utils.array_scan_temp_storage_size(-1, wp.int32, device)
 
-    with test.assertRaisesRegex(ValueError, r"count must be in the range"):
+    with test.assertRaisesRegex(ValueError, r"count must not exceed"):
         wp.utils.array_scan_temp_storage_size(2**31, wp.int32, device)
 
     # The largest count the native scan accepts can be sized without allocating.

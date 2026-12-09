@@ -78,8 +78,8 @@ template <typename T> struct cub_strided_iterator {
 
 template <typename T> bool array_sum_device(const T* ptr_a, T* ptr_out, int count, int byte_stride, int type_length)
 {
-    assert((byte_stride % sizeof(T)) == 0);
-    const int stride = byte_stride / sizeof(T);
+    assert((byte_stride % int(sizeof(T))) == 0);
+    const int stride = byte_stride / int(sizeof(T));
 
     ContextGuard guard(wp_cuda_context_get_current());
     cudaStream_t stream = static_cast<cudaStream_t>(wp_cuda_stream_get_current());
@@ -113,19 +113,19 @@ bool array_sum_device_dispatch(const T* ptr_a, T* ptr_out, int count, int byte_s
 
     // specialized calls for common vector types
 
-    if ((type_length % 4) == 0 && (byte_stride % sizeof(vec4)) == 0) {
+    if ((type_length % 4) == 0 && (byte_stride % int(sizeof(vec4))) == 0) {
         return array_sum_device(
             reinterpret_cast<const vec4*>(ptr_a), reinterpret_cast<vec4*>(ptr_out), count, byte_stride, type_length / 4
         );
     }
 
-    if ((type_length % 3) == 0 && (byte_stride % sizeof(vec3)) == 0) {
+    if ((type_length % 3) == 0 && (byte_stride % int(sizeof(vec3))) == 0) {
         return array_sum_device(
             reinterpret_cast<const vec3*>(ptr_a), reinterpret_cast<vec3*>(ptr_out), count, byte_stride, type_length / 3
         );
     }
 
-    if ((type_length % 2) == 0 && (byte_stride % sizeof(vec2)) == 0) {
+    if ((type_length % 2) == 0 && (byte_stride % int(sizeof(vec2))) == 0) {
         return array_sum_device(
             reinterpret_cast<const vec2*>(ptr_a), reinterpret_cast<vec2*>(ptr_out), count, byte_stride, type_length / 2
         );
@@ -225,10 +225,10 @@ bool array_inner_device(
     int type_length
 )
 {
-    assert((byte_stride_a % sizeof(ElemT)) == 0);
-    assert((byte_stride_b % sizeof(ElemT)) == 0);
-    const int stride_a = byte_stride_a / sizeof(ElemT);
-    const int stride_b = byte_stride_b / sizeof(ElemT);
+    assert((byte_stride_a % int(sizeof(ElemT))) == 0);
+    assert((byte_stride_b % int(sizeof(ElemT))) == 0);
+    const int stride_a = byte_stride_a / int(sizeof(ElemT));
+    const int stride_b = byte_stride_b / int(sizeof(ElemT));
 
     ContextGuard guard(wp_cuda_context_get_current());
     cudaStream_t stream = static_cast<cudaStream_t>(wp_cuda_stream_get_current());
@@ -259,21 +259,24 @@ bool array_inner_device_dispatch(
 
     // specialized calls for common vector types
 
-    if ((type_length % 4) == 0 && (byte_stride_a % sizeof(vec4)) == 0 && (byte_stride_b % sizeof(vec4)) == 0) {
+    if ((type_length % 4) == 0 && (byte_stride_a % int(sizeof(vec4))) == 0
+        && (byte_stride_b % int(sizeof(vec4))) == 0) {
         return array_inner_device(
             reinterpret_cast<const vec4*>(ptr_a), reinterpret_cast<const vec4*>(ptr_b), ptr_out, count, byte_stride_a,
             byte_stride_b, type_length / 4
         );
     }
 
-    if ((type_length % 3) == 0 && (byte_stride_a % sizeof(vec3)) == 0 && (byte_stride_b % sizeof(vec3)) == 0) {
+    if ((type_length % 3) == 0 && (byte_stride_a % int(sizeof(vec3))) == 0
+        && (byte_stride_b % int(sizeof(vec3))) == 0) {
         return array_inner_device(
             reinterpret_cast<const vec3*>(ptr_a), reinterpret_cast<const vec3*>(ptr_b), ptr_out, count, byte_stride_a,
             byte_stride_b, type_length / 3
         );
     }
 
-    if ((type_length % 2) == 0 && (byte_stride_a % sizeof(vec2)) == 0 && (byte_stride_b % sizeof(vec2)) == 0) {
+    if ((type_length % 2) == 0 && (byte_stride_a % int(sizeof(vec2))) == 0
+        && (byte_stride_b % int(sizeof(vec2))) == 0) {
         return array_inner_device(
             reinterpret_cast<const vec2*>(ptr_a), reinterpret_cast<const vec2*>(ptr_b), ptr_out, count, byte_stride_a,
             byte_stride_b, type_length / 2

@@ -4,6 +4,9 @@
 import contextlib
 import ctypes
 import io
+import mmap
+import sys
+import tempfile
 import unittest
 from typing import Any
 from unittest.mock import patch
@@ -34,10 +37,16 @@ def test_large_rejected_by_32bit_paths(test, device):
 
 
 class _OwnDescriptorSubclass(wp.array):
-    """Builds its own descriptor from the current shape, without a size check."""
+    """Return a prepacked descriptor with the array's current metadata."""
 
     def __ctype__(self):
-        return array_t(self.ptr, 0, self.ndim, self.shape, self.strides)
+        desc = array_t()
+        desc.data = self.ptr
+        desc.ndim = self.ndim
+        for i in range(self.ndim):
+            desc.shape[i] = self.shape[i]
+            desc.strides[i] = self.strides[i]
+        return desc
 
 
 def test_large_overriding_subclass_rejected(test, device):
@@ -52,6 +61,10 @@ def test_large_overriding_subclass_rejected(test, device):
     s = _HasArray()
     with test.assertRaisesRegex(TypeError, r"Struct field 'a'.*" + pattern):
         s.a = big
+
+    wide_stride = _OwnDescriptorSubclass(ptr=backing.ptr, shape=(2,), strides=(2**32,), dtype=wp.int8, device=device)
+    with test.assertRaisesRegex(RuntimeError, "stride.*4294967296"):
+        wp.launch(_length32, dim=1, inputs=[wide_stride], outputs=[lengths], device=device)
 
     small = _OwnDescriptorSubclass(ptr=backing.ptr, shape=(8,), dtype=wp.int8, device=device)
     wp.launch(_length32, dim=1, inputs=[small], outputs=[lengths], device=device)
@@ -94,9 +107,11 @@ def test_large_rejected_elsewhere(test, device):
     with test.assertRaisesRegex(ValueError, pattern):
         wp.utils.array_cast(f, a)
     with test.assertRaisesRegex(ValueError, pattern):
-        wp.utils.radix_sort_pairs(f, f, 4)
-    with test.assertRaisesRegex(ValueError, pattern):
+        wp.utils.radix_sort_pairs(f, f, f.size)
+    with test.assertRaisesRegex(ValueError, str(big_indices.size - 1)):
         wp.utils.segmented_sort_pairs(f, f, 4, big_indices)
+    with test.assertRaisesRegex(ValueError, pattern):
+        wp.utils.segmented_sort_pairs(f, f, 4, big_indices, big_indices)
     with test.assertRaisesRegex(ValueError, pattern):
         wp.utils.runlength_encode(f, f, big_indices)
 
@@ -106,6 +121,95 @@ def test_large_rejected_elsewhere(test, device):
         wp.Bvh(bounds, bounds)
 
     wp.synchronize_device(device)
+
+
+def test_native_count_bounds(test, device):
+    backing = wp.full(4, 7.0, dtype=float, device=device)
+    big = wp.array(ptr=backing.ptr, shape=(65536, 65536), dtype=float, device=device)
+    for call in (
+        lambda: wp.utils.array_scan(big, big),
+        lambda: wp.utils.array_sum(big),
+        lambda: wp.utils.array_inner(big, big),
+        lambda: wp.utils.runlength_encode(big, big, big),
+    ):
+        with test.assertRaisesRegex(ValueError, str(big.size)):
+            call()
+    test.assertEqual(wp.utils.array_sum(big, value_count=2), 14.0)
+    test.assertEqual(wp.utils.array_inner(big, big, count=2), 98.0)
+
+    out = wp.zeros(1, dtype=float, device=device)
+    with wp.ScopedCapture(device=device, apic=True, force_module_load=False) as capture:
+        with test.assertRaisesRegex(ValueError, str(big.size)):
+            wp.utils.array_scan(big, big)
+        with test.assertRaisesRegex(ValueError, str(big.size)):
+            wp.utils.array_sum(big, out=out)
+        wp.utils.array_sum(backing, out=out)
+    wp.capture_launch(capture.graph)
+    test.assertEqual(out.numpy()[0], 28.0)
+
+    for stride in (2**32, -(2**32)):
+        x = wp.array(ptr=backing.ptr, shape=(2,), strides=(stride,), dtype=float, device=device)
+        y = wp.empty(2, dtype=float, device=device)
+        with test.assertRaisesRegex(ValueError, str(stride)):
+            wp.utils.array_scan(x, y)
+        with test.assertRaisesRegex(ValueError, str(stride)):
+            wp.utils.array_scan(y, x)
+        with test.assertRaisesRegex(ValueError, str(stride)):
+            wp.utils.array_sum(x, axis=0)
+        with test.assertRaisesRegex(ValueError, str(stride)):
+            wp.utils.array_inner(y, x, axis=0)
+        test.assertEqual(wp.utils.array_sum(x, value_count=1), 7.0)
+        test.assertEqual(wp.utils.array_inner(x, x, count=1), 49.0)
+    np.testing.assert_array_equal(backing.numpy(), [7.0] * 4)
+
+
+def test_bounded_large_utilities(test, device):
+    def large_view(storage, stride=None):
+        return wp.array(ptr=storage.ptr, shape=(2**31 + 1,), strides=stride, dtype=storage.dtype, device=device)
+
+    backing = wp.array([1.0, 9.0, 2.0, 9.0], dtype=wp.float32, device=device)
+    x = large_view(backing, (8,))
+    test.assertEqual(wp.utils.array_sum(x, value_count=2), 3.0)
+    test.assertEqual(wp.utils.array_inner(x, x, count=2), 5.0)
+
+    broadcast = large_view(backing, (0,))
+    test.assertEqual(wp.utils.array_sum(broadcast, value_count=3), 3.0)
+    test.assertEqual(wp.utils.array_inner(broadcast, broadcast, count=3), 3.0)
+
+    vectors = wp.array([[1, 2, 3], [4, 5, 6]], dtype=wp.vec3, device=device)
+    reversed_vectors = wp.array(
+        ptr=vectors.ptr + 12, shape=(2,), strides=(-12,), capacity=vectors.capacity, dtype=wp.vec3, device=device
+    )
+    np.testing.assert_array_equal(wp.utils.array_sum(reversed_vectors), [5.0, 7.0, 9.0])
+    test.assertEqual(wp.utils.array_inner(reversed_vectors, reversed_vectors), 91.0)
+
+    keys = wp.array([3, 1, 0, 0], dtype=int, device=device)
+    values = wp.array([7, 9, 0, 0], dtype=int, device=device)
+    offsets = wp.array([0, 2], dtype=int, device=device)
+    for sort, args in ((wp.utils.radix_sort_pairs, ()), (wp.utils.segmented_sort_pairs, (offsets,))):
+        keys.assign([3, 1, 0, 0])
+        values.assign([7, 9, 0, 0])
+        sort(large_view(keys), large_view(values), 2, *args)
+        np.testing.assert_array_equal(keys.numpy()[:2], [1, 3])
+        np.testing.assert_array_equal(values.numpy()[:2], [9, 7])
+
+    copied = wp.zeros_like(keys)
+    wp.utils.array_cast(large_view(keys), large_view(copied), count=2)
+    wp.utils.array_cast(large_view(values), large_view(copied), count=0)
+    np.testing.assert_array_equal(copied.numpy(), [1, 3, 0, 0])
+
+    runs = wp.zeros_like(keys)
+    lengths = wp.zeros_like(keys)
+    count = wp.utils.runlength_encode(large_view(keys), large_view(runs), large_view(lengths), value_count=2)
+    test.assertEqual(count, 2)
+    np.testing.assert_array_equal(runs.numpy()[:2], [1, 3])
+    np.testing.assert_array_equal(lengths.numpy()[:2], [1, 1])
+    with test.assertRaisesRegex(RuntimeError, "input size"):
+        wp.utils.runlength_encode(keys, runs, lengths, value_count=5)
+    with test.assertRaisesRegex(RuntimeError, "contiguous"):
+        wp.utils.runlength_encode(keys[::2], runs, lengths)
+    with test.assertRaisesRegex(RuntimeError, "storage for one element"):
+        wp.utils.runlength_encode(keys, runs, lengths, run_count=wp.empty(0, dtype=int, device=device))
 
 
 def test_large_rejected_by_volume(test, device):
@@ -220,6 +324,37 @@ def _array_length(x: Any, out: wp.array[wp.int64]):
 _length_large = wp.overload(_array_length, {"x": wp.largearray[wp.int8]})
 _length_large_float = wp.overload(_array_length, {"x": wp.largearray[float]})
 _length32 = wp.overload(_array_length, {"x": wp.array[wp.int8]})
+
+
+@wp.kernel(module="unique")
+def _generic_large(x: wp.largearray[Any], out: wp.array[wp.int64]):
+    out[0] = len(x)
+    out[1] = wp.int64(x[0])
+
+
+def test_launch_generic_large(test, device):
+    out = wp.empty(2, dtype=wp.int64, device=device)
+    for dtype, size in ((wp.int32, 3), (wp.float32, 2**31 + 1)):
+        backing = wp.full(1, 7, dtype=dtype, device=device)
+        x = wp.array(ptr=backing.ptr, shape=(size,), strides=(0,), dtype=dtype, device=device)
+        wp.launch(_generic_large, dim=1, inputs=[x, out], device=device)
+        np.testing.assert_array_equal(out.numpy(), [size, 7])
+
+    with test.assertRaisesRegex(TypeError, "type mismatch"):
+        wp.launch(_generic_large, dim=1, inputs=[wp.empty((1, 1), device=device), out], device=device)
+
+
+def test_ordinary_descriptor_stride(test, device):
+    backing = wp.zeros(1, dtype=wp.int8, device=device)
+    out = wp.empty(2, dtype=wp.int64, device=device)
+    for stride in (2**31 - 1, -(2**31), 2**31, -(2**31) - 1):
+        x = wp.array(ptr=backing.ptr, dtype=wp.int8, shape=(2,), strides=(stride,), device=device)
+        if -(2**31) <= stride < 2**31:
+            wp.launch(_length32, dim=1, inputs=[x, out], device=device)
+            np.testing.assert_array_equal(out.numpy(), [2, 2])
+        else:
+            with test.assertRaisesRegex(ValueError, rf"stride.*{stride}.*dimension 0"):
+                wp.launch(_length32, dim=1, inputs=[x, out], device=device)
 
 
 def test_launch_mixed_signature(test, device):
@@ -1089,6 +1224,28 @@ wp.launch(_debug_uint64_index, 1, inputs=[x, out, wp.uint64(2**32 + 1), int(sys.
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn("Assertion failed", result.stderr)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Requires sparse file-backed mappings")
+    def test_native_wide_element_offsets(self):
+        # Map both possible offsets so an index narrowed to int32 reads a different, valid page.
+        stride = 2**30
+        with tempfile.TemporaryFile() as file:
+            file.truncate(16 * stride + 4)
+            with mmap.mmap(file.fileno(), 0) as mapping:
+                values = np.ndarray((9,), np.float32, mapping, offset=8 * stride, strides=(stride,))
+                values[:] = np.arange(1, 10, dtype=np.float32)
+                x = wp.array(values, dtype=float, device="cpu", copy=False)
+                out = wp.empty(9, dtype=float, device="cpu")
+                wp.utils.array_scan(x, out)
+                np.testing.assert_array_equal(out.numpy(), np.cumsum(values))
+                self.assertEqual(wp.utils.array_sum(x), 45.0)
+                self.assertEqual(wp.utils.array_inner(x, x), 285.0)
+
+    def test_numpy_descriptor_stride(self):
+        x = np.lib.stride_tricks.as_strided(np.zeros(1, dtype=np.int8), shape=(2,), strides=(2**32,))
+        out = wp.empty(2, dtype=wp.int64, device="cpu")
+        with self.assertRaisesRegex(ValueError, "stride.*4294967296"):
+            wp.launch(_length32, dim=1, inputs=[x, out], device="cpu")
+
     def test_allocation_capacity_overflow(self):
         size_t_range = ctypes.c_size_t(-1).value + 1
         for strides, byte_step in ((None, 4), ((8,), 8), ((np.int64(8),), 8)):
@@ -1176,6 +1333,10 @@ for test_func in (
     test_large_zero_stride_gradient,
     test_large_copy_on_tape_rejected,
     test_large_rejected_by_texture,
+    test_native_count_bounds,
+    test_bounded_large_utilities,
+    test_ordinary_descriptor_stride,
+    test_launch_generic_large,
     test_launch_mixed_signature,
     test_launch_type_errors,
     test_launch_array_subclass,
