@@ -5014,7 +5014,7 @@ def test_array_reduction_count_bounds_during_capture(test, device):
 
 
 def test_strided_whole_array_reductions_during_capture(test, device):
-    """Reject unsupported copies without invalidating the active capture."""
+    """Replay strided one-dimensional reductions, including a bounded prefix."""
     base = wp.array((1.0, 100.0, 2.0, 200.0, 3.0, 300.0), dtype=wp.float32, device=device)
     values = base[::2]
     other = wp.array((4.0, 5.0, 6.0), dtype=wp.float32, device=device)
@@ -5025,22 +5025,16 @@ def test_strided_whole_array_reductions_during_capture(test, device):
     zero_out = wp.full(1, -1.0, dtype=wp.float32, device=device)
 
     with wp.ScopedCapture(device=device, apic=True, force_module_load=False) as capture:
-        with test.assertRaisesRegex(NotImplementedError, r"array_sum\(\).*non-contiguous"):
-            wp.utils.array_sum(values, out=sum_out)
-        for a, b in ((values, other), (other, values)):
-            with test.assertRaisesRegex(NotImplementedError, r"array_inner\(\).*non-contiguous"):
-                wp.utils.array_inner(a, b, out=inner_out)
-
-        wp.utils.array_sum(other, out=sum_out)
-        wp.utils.array_inner(other, other, out=inner_out)
+        wp.utils.array_sum(values, out=sum_out, value_count=2)
+        wp.utils.array_inner(values, other, out=inner_out, count=2)
         wp.utils.array_sum(values, out=axis_sum_out, axis=0)
         wp.utils.array_inner(values, other, out=axis_inner_out, axis=0)
         wp.utils.array_sum(values, out=zero_out, value_count=0)
         wp.utils.array_inner(values, other, out=zero_out, count=0)
 
     wp.capture_launch(capture.graph)
-    test.assertEqual(sum_out.numpy()[0], 15.0)
-    test.assertEqual(inner_out.numpy()[0], 77.0)
+    test.assertEqual(sum_out.numpy()[0], 3.0)
+    test.assertEqual(inner_out.numpy()[0], 14.0)
     test.assertEqual(axis_sum_out.numpy()[0], 6.0)
     test.assertEqual(axis_inner_out.numpy()[0], 32.0)
     test.assertEqual(zero_out.numpy()[0], 0.0)
@@ -5048,8 +5042,8 @@ def test_strided_whole_array_reductions_during_capture(test, device):
     base.assign((7.0, 100.0, 8.0, 200.0, 9.0, 300.0))
     other.assign((1.0, 2.0, 3.0))
     wp.capture_launch(capture.graph)
-    test.assertEqual(sum_out.numpy()[0], 6.0)
-    test.assertEqual(inner_out.numpy()[0], 14.0)
+    test.assertEqual(sum_out.numpy()[0], 15.0)
+    test.assertEqual(inner_out.numpy()[0], 23.0)
     test.assertEqual(axis_sum_out.numpy()[0], 24.0)
     test.assertEqual(axis_inner_out.numpy()[0], 50.0)
 

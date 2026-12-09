@@ -97,10 +97,10 @@ void array_inner_host(
     const T* ptr_a, const T* ptr_b, T* ptr_out, int count, int byte_stride_a, int byte_stride_b, int type_length
 )
 {
-    assert((byte_stride_a % sizeof(T)) == 0);
-    assert((byte_stride_b % sizeof(T)) == 0);
-    const int stride_a = byte_stride_a / sizeof(T);
-    const int stride_b = byte_stride_b / sizeof(T);
+    assert((byte_stride_a % int(sizeof(T))) == 0);
+    assert((byte_stride_b % int(sizeof(T))) == 0);
+    const int64_t stride_a = byte_stride_a / int(sizeof(T));
+    const int64_t stride_b = byte_stride_b / int(sizeof(T));
 
     void (*inner_func)(const T*, const T*, T*, int);
     switch (type_length) {
@@ -128,8 +128,8 @@ void array_inner_host(
 
 template <typename T> void array_sum_host(const T* ptr_a, T* ptr_out, int count, int byte_stride, int type_length)
 {
-    assert((byte_stride % sizeof(T)) == 0);
-    const int stride = byte_stride / sizeof(T);
+    assert((byte_stride % int(sizeof(T))) == 0);
+    const int64_t stride = byte_stride / int(sizeof(T));
 
     void (*accumulate_func)(const T*, T*, int);
     switch (type_length) {

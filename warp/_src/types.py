@@ -3307,10 +3307,15 @@ def _array_descriptor_range_error(shape, strides) -> ValueError | None:
     try:
         check_array_shape(shape)
     except ValueError as error:
+        if len(shape) == 1 and shape[0] > ARRAY_MAX_EXTENT:
+            return ValueError(f"{error} Pass the array to a kernel parameter annotated wp.largearray[...] instead.")
         return error
 
-    for i, stride in enumerate(strides):
-        if not -(2**31) <= stride < 2**31:
+    if 0 in shape:
+        return None
+
+    for i, (size, stride) in enumerate(zip(shape, strides, strict=True)):
+        if size > 1 and not -(2**31) <= stride <= ARRAY_MAX_EXTENT:
             return ValueError(
                 "Array byte strides must fit in a signed 32-bit integer to be passed to native code, "
                 f"got {stride} bytes in dimension {i}."
@@ -3336,6 +3341,8 @@ class array_t(ctypes.Structure):
         self.flags = flags
         shape = shape[:ndim]
         strides = strides[:ndim]
+        if ndim and min(shape) < 0:
+            check_array_shape(shape)
 
         # ctypes silently wraps out-of-range values, which would make kernels address the wrong memory,
         # so write the dimensions and strides through struct, which rejects values that don't fit.
@@ -3347,8 +3354,8 @@ class array_t(ctypes.Structure):
             # it against a dense layout that it computes in 32 bits.
             empty = 0 in shape
             strides = tuple(
-                (stride + 2**31) % 2**32 - 2**31 if empty or dim_size == 1 else stride
-                for dim_size, stride in zip(shape, strides, strict=False)
+                (operator.index(stride) + 2**31) % 2**32 - 2**31 if empty or dim_size == 1 else stride
+                for dim_size, stride in zip(shape, strides, strict=True)
             )
             try:
                 _ARRAY_DESCRIPTOR_FORMATS[ndim].pack_into(self, _ARRAY_DESCRIPTOR_SHAPE_OFFSET, *shape, *strides)
@@ -4090,20 +4097,19 @@ def large_array_error(arr, what: str) -> ValueError:
     )
 
 
-def check_descriptor_shape(shape, what: str = "The 32-bit array descriptor") -> None:
-    """Raise if ``shape`` cannot be stored in the 32-bit shape fields of ``array_t``.
+def checked_array_stride(stride: int, what: str) -> int:
+    """Return a byte stride that fits a native signed 32-bit stride field."""
+    stride = operator.index(stride)
+    if not -(2**31) <= stride <= ARRAY_MAX_EXTENT:
+        raise ValueError(f"{what} requires a byte stride that fits in a signed 32-bit integer, got {stride} bytes")
+    return stride
 
-    For callers that build an ``array_t`` directly from foreign metadata rather than from a ``wp.array``.
-    """
 
-    for dim_index, dim_size in enumerate(shape):
-        if dim_size > ARRAY_MAX_EXTENT:
-            if len(shape) == 1:
-                raise large_array_error(dim_size, what)
-            raise ValueError(
-                "Array shapes must not exceed the maximum representable value of a signed 32-bit integer "
-                f"in arrays with more than one dimension, got {dim_size} in dimension {dim_index}."
-            )
+def _check_array_descriptor_layout(shape, strides):
+    """Validate the metadata packed into the signed fields of an ordinary array descriptor."""
+    error = _array_descriptor_range_error(shape, strides)
+    if error is not None:
+        raise error
 
 
 def array_ctype_from_interface(interface: dict, dtype=None, owner=None):
@@ -4114,7 +4120,7 @@ def array_ctype_from_interface(interface: dict, dtype=None, owner=None):
     strides = interface.get("strides")
     typestr = interface.get("typestr")
 
-    # the descriptor only rejects dimensions that don't fit in 32 bits, so also reject negative ones like wp.array()
+    # Validate the external shape before computing any default strides.
     check_array_shape(shape)
 
     element_dtype = dtype_from_numpy(np.dtype(typestr))
@@ -4153,8 +4159,6 @@ def array_ctype_from_interface(interface: dict, dtype=None, owner=None):
             raise RuntimeError(
                 f"Could not convert array interface with typestr='{typestr}' to Warp array with dtype={dtype}"
             )
-
-    check_descriptor_shape(shape)
 
     # create array descriptor
     array_ctype = array_t(ptr, 0, len(shape), shape, strides)
@@ -5293,12 +5297,6 @@ class array(Array[DType, NDim]):
     # construct a C-representation of the array for passing to kernels
     def __ctype__(self):
         if self.ctype is None:
-            # Checked only when the descriptor is built, so the cached path stays one test. It reads the
-            # current shape, so it holds however the method is called and catches a shape assigned after
-            # construction. Known limit: a descriptor cached while the array was small is not
-            # invalidated if ``shape`` is later reassigned to a large value (``shape`` is a plain attribute).
-            if self.ndim == 1 and self.shape[0] > ARRAY_MAX_EXTENT:
-                raise large_array_error(self, "The 32-bit array descriptor")
             data = 0 if self.ptr is None else ctypes.c_uint64(self.ptr)
             grad = 0 if self.grad is None or self.grad.ptr is None else ctypes.c_uint64(self.grad.ptr)
             flags = 0
@@ -5327,10 +5325,7 @@ class array(Array[DType, NDim]):
             c.data = 0 if self.ptr is None else self.ptr
             c.grad = 0 if self.grad is None or self.grad.ptr is None else self.grad.ptr
             c.shape[0] = self.shape[0]
-            stride = self.strides[0]
-            if not -(2**31) <= stride <= ARRAY_MAX_EXTENT:
-                raise ValueError(f"wp.largearray parameters require a byte stride that fits in 32 bits, got {stride}")
-            c.stride = stride
+            c.stride = checked_array_stride(self.strides[0], "wp.largearray")
             c.flags = ARRAY_FLAG_RETAIN_GRAD if self._retain_grad else 0
             self._ctype64 = c
 
@@ -5591,8 +5586,12 @@ class array(Array[DType, NDim]):
             _check_fill_capturable(self.device, cvalue_size)
         else:
             _check_fill_capturable(self.device, cvalue_size, self.strides, self.dtype, value)
-        # build the descriptor before tracking, so a rejected stride leaves the capture untouched
-        carr = None if self.is_contiguous else self.__ctype__()
+        # Validate before tracking, so a rejected stride leaves the capture untouched.
+        if not self.is_contiguous:
+            if self._is_large:
+                checked_array_stride(self.strides[0], "array.fill_() on a large array")
+            else:
+                carr = self.__ctype__()
         self._apic_ensure_tracked()
 
         # prefer using memtile for contiguous arrays, because it should be faster than generic fill
@@ -5615,13 +5614,8 @@ class array(Array[DType, NDim]):
         self.mark_init()
 
     def _fill_large_strided(self, value_ptr, value_size):
-        stride = operator.index(self.strides[0])
-        if not -(2**31) <= stride <= ARRAY_MAX_EXTENT:
-            raise ValueError(
-                f"array.fill_() on a large array requires a byte stride that fits in a signed 32-bit integer, got {stride}"
-            )
-
         # Broadcast views alias one element. Fill it once to avoid racing writes on CUDA.
+        stride = operator.index(self.strides[0])
         length = 1 if stride == 0 else self.shape[0]
         core = warp._src.context.runtime.core
         for start in range(0, length, ARRAY_MAX_EXTENT):
@@ -6653,7 +6647,8 @@ class largearray(Array[DType, NDim]):
     """Kernel parameter annotation for a 1-D :class:`warp.array` addressed with 64-bit indices.
 
     Annotate a kernel parameter as ``wp.largearray[dtype]`` to pass a 1-D :class:`warp.array` of any length,
-    including arrays with more than ``2**31 - 1`` elements. The array itself is an ordinary
+    including arrays with more than ``2**31 - 1`` elements. Use ``wp.largearray[Any]`` to infer
+    the element dtype from the array at launch. The array itself is an ordinary
     :class:`warp.array`; only the descriptor passed to the kernel differs.
 
     ``wp.largearray`` is not a class to instantiate: create arrays with :func:`warp.array`,
@@ -6957,15 +6952,6 @@ def _normalize_array_argument_type(value):
     return annotation_cls(value.dtype, value.ndim)
 
 
-def _reject_large_subclass(value) -> None:
-    """Raise if an :class:`array` subclass instance is too large for the 32-bit descriptor.
-
-    A subclass's own ``__ctype__()`` may build an ``array_t`` from the current shape without a size check.
-    """
-    if value.ndim == 1 and value.shape[0] > ARRAY_MAX_EXTENT:
-        raise large_array_error(value, "The 32-bit array descriptor")
-
-
 def _validate_array_subclass_descriptor(value, descriptor, expected_family, ndim):
     """Validate a subclass descriptor's layout before passing it to native code.
 
@@ -6974,9 +6960,9 @@ def _validate_array_subclass_descriptor(value, descriptor, expected_family, ndim
     """
     if type(value) is expected_family:
         return descriptor
-    if expected_family is array and value.ndim == 1 and value.shape[0] > ARRAY_MAX_EXTENT:
-        # the subclass's own __ctype__() may have built a descriptor with a wrapped length
-        raise large_array_error(value, "The 32-bit array descriptor")
+    if expected_family is array:
+        # A subclass can return a prepacked descriptor.
+        _check_array_descriptor_layout(value.shape, value.strides)
     descriptor_cls = _ARRAY_CTYPE_MAP[expected_family]
     if not issubclass(type(descriptor), descriptor_cls):
         raise TypeError(
@@ -9896,16 +9882,9 @@ def infer_argument_types(args: list[Any], template_types, arg_names: list[str] |
             raise TypeError(f"Unable to infer the type of argument '{arg_name}': {error}") from error
         if family is not None:
             template = template_types[i]
-            if (
-                type(template) is _LargeArrayAnnotation
-                and family is array
-                and arg.ndim == template.ndim
-                and types_equal(arg.dtype, template.dtype)
-                and not type_is_generic(template.dtype)
-            ):
-                # The declared annotation determines how a matching wp.array is packed.
-                arg_types.append(template)
-                continue
+            if type(template) is _LargeArrayAnnotation and family is array and arg.ndim == 1:
+                # The parameter selects the descriptor and the argument supplies its concrete dtype.
+                family = largearray
             annotation_cls = _ARRAY_ANNOTATION_MAP.get(family)
             if annotation_cls is not None:
                 arg_types.append(annotation_cls(arg.dtype, arg.ndim))

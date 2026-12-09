@@ -254,7 +254,8 @@ def from_torch(
         strides = tuple(strides[:-dtype_dims]) or (ctype_size,)
 
     if return_ctype:
-        warp._src.types.check_descriptor_shape(shape)
+        # Validate the descriptor before allocating or attaching a gradient.
+        array_ctype = warp._src.types.array_t(t.data_ptr(), 0, len(shape), shape, strides)
 
     # gradient
     # - if return_ctype is False, we set `grad` to a wp.array or None
@@ -299,10 +300,7 @@ def from_torch(
             grad_ptr = grad.ptr
 
     if return_ctype:
-        ptr = t.data_ptr()
-
-        # create array descriptor
-        array_ctype = warp._src.types.array_t(ptr, grad_ptr, len(shape), shape, strides)
+        array_ctype.grad = grad_ptr
 
         # keep data and gradient alive
         array_ctype._ref = t

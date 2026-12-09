@@ -25,7 +25,7 @@ from warp._src import logger as _logger_module
 from warp._src.context import Allocator, CaptureMode, DeviceLike, _validate_allocator, timing_result_t
 from warp._src.function_dispatch import warp_function
 from warp._src.logger import Logger, LoggerBasic, _validate_logger, get_logger, log_debug, set_logger
-from warp._src.types import Array, DType, type_repr, types_equal
+from warp._src.types import ARRAY_MAX_EXTENT, Array, DType, checked_array_stride, type_repr, types_equal
 
 # Cache for wp.map(): (func_name, input_descriptors, output_type_descriptor) -> (out_dtypes, kernel)
 map_cache: dict[tuple, tuple] = {}
@@ -87,15 +87,6 @@ def _cuda_device_scope(device) -> contextlib.AbstractContextManager:
     return device.context_guard if device.is_cuda else _NO_SCOPE
 
 
-def _check_native_strides(operation, *strides):
-    """Reject byte strides that ctypes would silently wrap when passed as native ``int`` arguments."""
-    for stride in strides:
-        if not -(1 << 31) <= stride <= (1 << 31) - 1:
-            raise ValueError(
-                f"{operation}() requires byte strides that fit in a signed 32-bit integer, got {stride} bytes."
-            )
-
-
 def _array_scan_scalar_type(dtype: type) -> type:
     """Return the scalar type that :func:`array_scan` scans for ``dtype``, or raise if unsupported."""
     if wp._src.types.type_is_scalar(dtype) or wp._src.types.type_is_vector(dtype):
@@ -103,6 +94,25 @@ def _array_scan_scalar_type(dtype: type) -> type:
         if scalar_type in (wp.int32, wp.int64, wp.float32, wp.float64):
             return scalar_type
     raise RuntimeError(f"Unsupported data type: {type_repr(dtype)}")
+
+
+def _checked_count(count: int, operation: str, name: str = "count") -> int:
+    """Return a non-negative element count representable by the native C int."""
+    count = operator.index(count)
+    if count < 0:
+        raise ValueError(f"{operation} {name} must be non-negative, got {count}")
+    if count > ARRAY_MAX_EXTENT:
+        raise ValueError(f"{operation} {name} must not exceed {ARRAY_MAX_EXTENT}, got {count}")
+    return count
+
+
+def _native_array_stride(arr, axis, scalar_size, operation):
+    """Return the byte stride passed to a native scalar iterator."""
+    stride = wp._src.types.type_size_in_bytes(arr.dtype) if axis is None else arr.strides[axis]
+    stride = checked_array_stride(stride, operation)
+    if stride % scalar_size:
+        raise RuntimeError(f"{operation} requires scalar-aligned byte strides, got {stride}")
+    return stride
 
 
 def array_scan_temp_storage_size(count: int, dtype: type, device: DeviceLike = None) -> int:
@@ -147,9 +157,7 @@ def array_scan_temp_storage_size(count: int, dtype: type, device: DeviceLike = N
             with wp.ScopedCapture(device="cuda:0") as capture:
                 wp.utils.array_scan(src, dst, inclusive=False, temp_storage=temp)
     """
-    count = operator.index(count)
-    if count < 0 or count > 2**31 - 1:
-        raise ValueError(f"count must be in the range [0, 2**31 - 1], got {count}")
+    count = _checked_count(count, "array_scan_temp_storage_size()")
 
     scalar_type = _array_scan_scalar_type(dtype)
 
@@ -172,16 +180,6 @@ def array_scan_temp_storage_size(count: int, dtype: type, device: DeviceLike = N
     if not native_func(device.context, count, ctypes.byref(size)):
         raise RuntimeError(runtime.get_error_string())
     return size.value
-
-
-def _raise_large(what: str, *arrays) -> None:
-    """Raise the large-array error for the first of ``arrays`` that is too large for 32-bit entry points.
-
-    Callers test ``_is_large`` inline, so this only runs once a large array has been found.
-    """
-    for arr in arrays:
-        if arr is not None and arr._is_large:
-            raise wp._src.types.large_array_error(arr, what)
 
 
 @warp_function
@@ -231,6 +229,7 @@ def array_scan(
           graph captures that Warp did not start. CPU scans do not use it.
 
     Raises:
+        ValueError: If the flattened element count or either scan byte stride exceeds the signed 32-bit range.
         RuntimeError: If array storage devices don't match, if storage size is insufficient, if data types
           are unsupported, or if ``temp_storage`` is invalid or too small.
         NotImplementedError: If called with a non-empty, negatively-strided
@@ -238,15 +237,13 @@ def array_scan(
           ``apic=True``.
     """
 
-    # The native scan takes the element count as a C int.
-    if in_array._is_large or out_array._is_large:
-        _raise_large("wp.utils.array_scan()", in_array, out_array)
-
     if in_array.device != out_array.device:
         raise RuntimeError(f"In and out array storage devices do not match ({in_array.device} vs {out_array.device})")
 
     if in_array.size != out_array.size:
         raise RuntimeError(f"In and out array storage sizes do not match ({in_array.size} vs {out_array.size})")
+
+    count = _checked_count(in_array.size, "array_scan()")
 
     if not types_equal(in_array.dtype, out_array.dtype):
         raise RuntimeError(
@@ -263,7 +260,7 @@ def array_scan(
         if not temp_storage.is_contiguous:
             raise RuntimeError("temp_storage must be contiguous")
 
-    if in_array.size == 0:
+    if count == 0:
         return
 
     if not in_array.is_contiguous and in_array.ndim != 1:
@@ -274,16 +271,12 @@ def array_scan(
 
     scalar_type = _array_scan_scalar_type(in_array.dtype)
     type_length = wp._src.types.type_size(in_array.dtype)
-    dtype_size = wp._src.types.type_size_in_bytes(in_array.dtype)
-    in_stride = in_array.strides[0] if in_array.ndim == 1 and not in_array.is_contiguous else dtype_size
-    out_stride = out_array.strides[0] if out_array.ndim == 1 and not out_array.is_contiguous else dtype_size
-
-    if in_array.size == 1:
-        # a single element only reads index 0, so its stride doesn't matter
-        in_stride = out_stride = dtype_size
-
-    # check before tracking, so a rejected stride leaves an APIC capture untouched
-    _check_native_strides("array_scan", in_stride, out_stride)
+    scalar_size = wp._src.types.type_size_in_bytes(scalar_type)
+    # A single element only uses index 0, so it can use the default stride.
+    in_axis = None if in_array.is_contiguous or count == 1 else 0
+    out_axis = None if out_array.is_contiguous or count == 1 else 0
+    in_stride = _native_array_stride(in_array, in_axis, scalar_size, "array_scan()")
+    out_stride = _native_array_stride(out_array, out_axis, scalar_size, "array_scan()")
 
     from warp._src.context import _get_apic_capture_for_device, runtime  # noqa: PLC0415
 
@@ -323,7 +316,7 @@ def array_scan(
             raise RuntimeError(f"Unsupported data type: {type_repr(in_array.dtype)}")
 
     if in_array.device.is_cpu:
-        native_func(in_array.ptr, out_array.ptr, in_array.size, in_stride, out_stride, type_length, inclusive)
+        native_func(in_array.ptr, out_array.ptr, count, in_stride, out_stride, type_length, inclusive)
         return
 
     temp_ptr = 0
@@ -332,7 +325,7 @@ def array_scan(
         temp_bytes = temp_storage.size * wp._src.types.type_size_in_bytes(temp_storage.dtype)
         if temp_bytes == 0:
             # A null pointer would make the native scan allocate instead.
-            required = array_scan_temp_storage_size(in_array.size, in_array.dtype, in_array.device)
+            required = array_scan_temp_storage_size(count, in_array.dtype, in_array.device)
             raise RuntimeError(
                 f"Warp error: array_scan() temporary storage is too small: {required} bytes required, 0 bytes provided"
             )
@@ -342,7 +335,7 @@ def array_scan(
         status = native_func(
             in_array.ptr,
             out_array.ptr,
-            in_array.size,
+            count,
             in_stride,
             out_stride,
             type_length,
@@ -370,16 +363,15 @@ def radix_sort_pairs(
         keys: Array of keys to sort. Must be of type ``int32``, ``uint32``, ``float32``, ``int64``, ``uint64``,
           or ``float64``.
         values: Array of values to sort along with keys. Elements must be 4 or 8 bytes wide.
-        count: Number of elements to sort.
+        count: Number of elements to sort, from zero through ``2**31 - 1``.
         begin_bit: The least-significant key bit to start sorting from.
         end_bit: The key bit to stop sorting at. If ``None``, sorts through the full key width.
 
     Raises:
+        ValueError: If ``count`` is outside the signed 32-bit non-negative range.
         RuntimeError: If array storage devices don't match, if storage size is insufficient, or if data types are unsupported.
     """
-    # The native sort takes the count as a C int and works on 2 * count elements of each array.
-    if keys._is_large or values._is_large:
-        _raise_large("wp.utils.radix_sort_pairs()", keys, values)
+    count = _checked_count(count, "radix_sort_pairs()")
 
     if keys.device != values.device:
         raise RuntimeError(f"Keys and values array storage devices do not match ({keys.device} vs {values.device})")
@@ -528,7 +520,7 @@ def segmented_sort_pairs(
 
     Raises:
         TypeError: If ``count`` is not an integer.
-        ValueError: If ``count`` is outside the signed 32-bit non-negative integer range or a segment range is invalid
+        ValueError: If ``count`` or the number of segments exceeds the signed 32-bit non-negative range, or a segment range is invalid
             during direct CPU execution.
         RuntimeError: If the arrays reside on different devices, ``keys`` or ``values`` has insufficient storage, an
             array is not contiguous, a segment-index array is not one-dimensional, the segment-index arrays have
@@ -548,19 +540,9 @@ def segmented_sort_pairs(
         raise TypeError("count must be an integer")
 
     try:
-        count = operator.index(count)
+        count = _checked_count(count, "segmented_sort_pairs()")
     except TypeError as e:
         raise TypeError("count must be an integer") from e
-
-    if count < 0:
-        raise ValueError(f"count must be non-negative, got {count}")
-    if count > (1 << 31) - 1:
-        raise ValueError(f"count must not exceed {(1 << 31) - 1}, got {count}")
-
-    # The native sort takes the counts as C ints. segment_end_indices needs no check of its own: it
-    # must have the same size as segment_start_indices, or is a slice of it.
-    if keys._is_large or values._is_large or segment_start_indices._is_large:
-        _raise_large("wp.utils.segmented_sort_pairs()", keys, values, segment_start_indices)
 
     segment_devices_match = segment_start_indices.device == keys.device
     if segment_end_indices is not None:
@@ -596,10 +578,8 @@ def segmented_sort_pairs(
         num_segments = max(0, segment_start_indices.size - 1)
         if num_segments == 0:
             return
-
-        segment_end_indices = segment_start_indices[1:]
-        segment_end_indices_ptr = segment_end_indices.ptr
-        segment_start_indices_ptr = segment_start_indices.ptr
+        # Adjacent offsets share one allocation, including during capture.
+        segment_end_indices_ptr = segment_start_indices.ptr + segment_start_indices.strides[0]
     else:
         if segment_end_indices.dtype != wp.int32:
             raise RuntimeError("segment_end_indices array must be of type int32")
@@ -619,8 +599,8 @@ def segmented_sort_pairs(
         num_segments = segment_start_indices.size
 
         segment_end_indices_ptr = segment_end_indices.ptr
-        segment_start_indices_ptr = segment_start_indices.ptr
 
+    num_segments = _checked_count(num_segments, "segmented_sort_pairs()", "segment count")
     if num_segments == 0:
         return
 
@@ -641,7 +621,7 @@ def segmented_sort_pairs(
                 keys.ptr,
                 values.ptr,
                 count,
-                segment_start_indices_ptr,
+                segment_start_indices.ptr,
                 segment_end_indices_ptr,
                 num_segments,
             )
@@ -650,7 +630,7 @@ def segmented_sort_pairs(
                 keys.ptr,
                 values.ptr,
                 count,
-                segment_start_indices_ptr,
+                segment_start_indices.ptr,
                 segment_end_indices_ptr,
                 num_segments,
             )
@@ -670,7 +650,7 @@ def segmented_sort_pairs(
                 keys.ptr,
                 values.ptr,
                 count,
-                segment_start_indices_ptr,
+                segment_start_indices.ptr,
                 segment_end_indices_ptr,
                 num_segments,
             ):
@@ -696,9 +676,9 @@ def runlength_encode(
     host-return form cannot represent a replay-time result.
 
     Args:
-        values: Input array to encode. Must be of type ``int32``.
-        run_values: Output array to store unique values. Must be at least value_count in size.
-        run_lengths: Output array to store run lengths. Must be at least value_count in size.
+        values: Contiguous input array of type ``int32``.
+        run_values: Contiguous output array for the unique values, with space for ``value_count`` elements.
+        run_lengths: Contiguous output array for the run lengths, with space for ``value_count`` elements.
         run_count: Optional output array to store the number of runs.
           If ``None``, returns the count as an integer.
         value_count: Number of values to process. If ``None``, processes entire array.
@@ -707,15 +687,12 @@ def runlength_encode(
         Number of runs if ``run_count`` is ``None``, otherwise returns the ``run_count`` array.
 
     Raises:
-        RuntimeError: If array storage devices don't match, if storage size is insufficient, if data types are
-          unsupported, or if ``value_count`` is negative.
+        ValueError: If ``value_count`` exceeds the signed 32-bit element limit.
+        RuntimeError: If storage devices differ, storage is insufficient, the data layout or type is
+          unsupported, or ``value_count`` is negative.
         NotImplementedError: If ``run_count`` is ``None`` for a non-empty call
           during CPU graph capture or CUDA graph capture with ``apic=True``.
     """
-    # The native encoder takes the value count as a C int.
-    if values._is_large or run_values._is_large or run_lengths._is_large:
-        _raise_large("wp.utils.runlength_encode()", values, run_values, run_lengths)
-
     if run_values.device != values.device or run_lengths.device != values.device:
         raise RuntimeError("run_values, run_lengths and values storage devices do not match")
 
@@ -724,6 +701,9 @@ def runlength_encode(
     elif value_count < 0:
         raise RuntimeError(f"value_count must be non-negative, got {value_count}")
 
+    value_count = _checked_count(value_count, "runlength_encode()", "value_count")
+    if value_count > values.size:
+        raise RuntimeError(f"value_count must not exceed the input size ({values.size}), got {value_count}")
     if run_values.size < value_count or run_lengths.size < value_count:
         raise RuntimeError(f"Output array storage sizes must be at least equal to value_count ({value_count})")
 
@@ -734,6 +714,9 @@ def runlength_encode(
 
     if run_lengths.dtype != wp.int32:
         raise RuntimeError("run_lengths array must be of type int32")
+
+    if value_count and not (values.is_contiguous and run_values.is_contiguous and run_lengths.is_contiguous):
+        raise RuntimeError("runlength_encode() requires contiguous input and output arrays")
 
     from warp._src.context import _get_apic_capture_for_device, runtime  # noqa: PLC0415
 
@@ -757,6 +740,8 @@ def runlength_encode(
             raise RuntimeError("run_count storage device does not match other arrays")
         if run_count.dtype != wp.int32:
             raise RuntimeError("run_count array must be of type int32")
+        if run_count.size == 0:
+            raise RuntimeError("run_count must have storage for one element")
         if value_count == 0:
             run_count.zero_()
             return run_count
@@ -802,7 +787,26 @@ def _array_reduce_host_zero(dtype):
     return np.zeros(type_shape, dtype=wp._src.types.dtype_to_numpy(scalar_type))[()]
 
 
-_APIC_REDUCTION_INT_MAX = (1 << 31) - 1
+def _reduction_count(count, size, operation, name):
+    if count is None:
+        count = size
+    elif count < 0:
+        raise RuntimeError(f"{operation}() received a negative count, got {count}")
+    elif count > size:
+        raise RuntimeError(f"{operation}() {name} must not exceed {size}, got {count}")
+    return _checked_count(count, f"{operation}()", name)
+
+
+def _native_reduction_axis(axis, count, scalar_size, *inputs):
+    """Use the physical 1-D stride when the native scalar iterator can represent it."""
+    if axis is None and inputs[0].ndim == 1 and all(isinstance(arr, wp.array) for arr in inputs):
+        if count == 1 or all(arr.strides[0] % scalar_size == 0 for arr in inputs):
+            return 0
+        # Unaligned data needs a contiguous copy. Validate its descriptor before allocating the copy.
+        for arr in inputs:
+            if not arr.is_contiguous:
+                arr.__ctype__()
+    return axis
 
 
 def _normalize_array_reduction_axis(operation, axis, ndim):
@@ -815,18 +819,7 @@ def _normalize_array_reduction_axis(operation, axis, ndim):
 
 
 def _validate_apic_array_reduction_layout(operation, inputs, out, axis, output_shape, scalar_size):
-    """Validate reduction metadata that crosses the native signed-int ABI."""
-    if axis is None:
-        reduction_strides = [wp._src.types.type_size_in_bytes(arr.dtype) for arr in inputs]
-    else:
-        reduction_strides = [arr.strides[axis] for arr in inputs]
-
-    if any(stride > _APIC_REDUCTION_INT_MAX for stride in reduction_strides):
-        raise RuntimeError(
-            f"APIC capture does not support {operation}() with a reduction stride greater than "
-            f"{_APIC_REDUCTION_INT_MAX} bytes"
-        )
-
+    """Check the scalar alignment required by capture and replay."""
     participating_arrays = (*inputs, out)
     if any(not arr.ptr or arr.ptr % scalar_size != 0 for arr in participating_arrays):
         raise RuntimeError(f"APIC capture requires {operation}() input and output addresses to be scalar-aligned")
@@ -836,7 +829,7 @@ def _validate_apic_array_reduction_layout(operation, inputs, out, axis, output_s
 
     layout_strides = []
     for arr in inputs:
-        layout_strides.extend(stride for dim, stride in enumerate(arr.strides) if dim == axis or output_shape[dim] > 1)
+        layout_strides.extend(stride for dim, stride in enumerate(arr.strides) if output_shape[dim] > 1)
     layout_strides.extend(stride for dim, stride in enumerate(out.strides) if output_shape[dim] > 1)
     if any(stride % scalar_size != 0 for stride in layout_strides):
         raise RuntimeError(f"APIC capture requires {operation}() participating strides to be scalar-aligned")
@@ -867,7 +860,7 @@ def array_sum(
     During CPU graph capture, or CUDA graph capture with ``apic=True``,
     non-empty calls require an explicit ``out`` array so replay can store the
     current result. Existing whole-array, explicit-count, composite-dtype, and
-    positive-stride axis reductions are recorded. Non-empty whole-array reductions
+    positive-stride one-dimensional and axis reductions are recorded. Non-empty whole-array reductions
     that require a contiguous copy are unsupported during API Capture (APIC)
     recording; make inputs contiguous before capture or specify an axis for
     strided reductions. Negative strides raise ``NotImplementedError`` during APIC recording. Counts and
@@ -887,27 +880,20 @@ def array_sum(
         otherwise returns the ``out`` array.
 
     Raises:
+        ValueError: If the effective count or reduction byte stride exceeds the signed 32-bit range.
         IndexError: If ``axis`` is outside the valid range for ``values``.
-        RuntimeError: If ``value_count`` exceeds the reduction size, output array storage device or data type is
+        RuntimeError: If ``value_count`` is negative or exceeds the reduction size, output array storage device or data type is
             incompatible with input array, or an APIC-recorded call uses an unsupported count or memory layout.
         NotImplementedError: If a non-empty call during APIC recording omits
             ``out``. Also raised if any input or output array has a negative
             stride during APIC recording, including for a zero-count call, or a
             non-empty whole-array reduction requires a contiguous copy during APIC recording.
     """
-    # The native reduction takes the count as a C int. ``out`` needs no check: it must have the
-    # reduced shape, which for a large (1-D) ``values`` is (1,).
-    if values._is_large:
-        _raise_large("wp.utils.array_sum()", values)
-
     if axis is not None:
         axis = _normalize_array_reduction_axis("array_sum", axis, values.ndim)
 
     max_count = values.size if axis is None else values.shape[axis]
-    if value_count is None:
-        value_count = max_count
-    elif value_count > max_count:
-        raise RuntimeError(f"array_sum() value_count must not exceed {max_count}, got {value_count}")
+    value_count = _reduction_count(value_count, max_count, "array_sum", "value_count")
 
     if axis is None:
         output_shape = (1,)
@@ -919,18 +905,20 @@ def array_sum(
     has_reduction_work = value_count > 0 and all(dim > 0 for dim in output_shape)
     type_size = wp._src.types.type_size(values.dtype)
     scalar_type = wp._src.types.type_scalar_type(values.dtype)
+    scalar_size = wp._src.types.type_size_in_bytes(scalar_type)
+    reduction_axis = _native_reduction_axis(axis, value_count, scalar_size, values) if has_reduction_work else axis
     requires_copy = (
-        axis is None and not values.is_contiguous and (value_count != values.size or not _array_is_compact(values))
+        reduction_axis is None
+        and not values.is_contiguous
+        and (value_count != values.size or not _array_is_compact(values))
     )
+
+    if has_reduction_work:
+        stride_axis = reduction_axis if value_count > 1 else None
+        stride = _native_array_stride(values, stride_axis, scalar_size, "array_sum()")
 
     apic_capture = context._get_apic_capture_for_device(values.device)
     if apic_capture is not None:
-        if value_count < 0:
-            raise RuntimeError("APIC capture does not support array_sum() with a negative count")
-        if value_count > _APIC_REDUCTION_INT_MAX:
-            raise RuntimeError(
-                f"APIC capture does not support array_sum() with a count greater than {_APIC_REDUCTION_INT_MAX}"
-            )
         if has_reduction_work and out is None:
             raise NotImplementedError("APIC capture requires array_sum() to receive an explicit out array")
         if any(stride < 0 for stride in values.strides) or (
@@ -962,16 +950,16 @@ def array_sum(
 
     if apic_capture is not None:
         if has_reduction_work:
-            scalar_size = wp._src.types.type_size_in_bytes(scalar_type)
-            _validate_apic_array_reduction_layout("array_sum", (values,), out, axis, output_shape, scalar_size)
-        elif value_count == 0 and not out.is_contiguous:
-            # out.zero_() needs this descriptor: build it before tracking, so a rejected stride
-            # leaves the capture untouched
+            _validate_apic_array_reduction_layout(
+                "array_sum", (values,), out, reduction_axis, output_shape, scalar_size
+            )
+        elif out.size and not out.is_contiguous:
+            # Build the descriptor needed by out.zero_() before tracking either array.
             out.__ctype__()
         apic_capture.track_array(values)
         apic_capture.track_array(out)
 
-    if value_count == 0:
+    if not has_reduction_work:
         out.zero_()
         if axis is None and host_return:
             return out.numpy()[0]
@@ -995,7 +983,6 @@ def array_sum(
     if axis is None:
         if requires_copy:
             values = values.contiguous()
-        stride = wp._src.types.type_size_in_bytes(values.dtype)
         with _cuda_device_scope(values.device):
             status = native_func(values.ptr, out.ptr, value_count, stride, type_size)
             if values.device.is_cuda and not status:
@@ -1005,11 +992,6 @@ def array_sum(
             return out.numpy()[0]
         return out
 
-    # a single value per reduction only reads index 0, so its stride doesn't matter
-    stride = values.strides[axis] if value_count > 1 else 0
-    # an empty output never calls into native code, so its stride doesn't matter either
-    if out.size > 0:
-        _check_native_strides("array_sum", stride)
     with _cuda_device_scope(values.device):
         for idx in np.ndindex(output_shape):
             out_offset = sum(i * s for i, s in zip(idx, out.strides, strict=True))
@@ -1042,7 +1024,7 @@ def array_inner(
     During CPU graph capture, or CUDA graph capture with ``apic=True``,
     non-empty calls require an explicit ``out`` array so replay can store the
     current result. Existing whole-array, explicit-count, composite-dtype, and
-    positive-stride axis reductions are recorded. Non-empty whole-array reductions
+    positive-stride one-dimensional and axis reductions are recorded. Non-empty whole-array reductions
     that require contiguous copies are unsupported during API Capture (APIC)
     recording; make inputs contiguous before capture or specify an axis for
     strided reductions. Negative strides raise ``NotImplementedError`` during APIC recording. Counts and
@@ -1063,9 +1045,10 @@ def array_inner(
         otherwise returns the ``out`` array.
 
     Raises:
-        ValueError: If ``a`` and ``b`` have different shapes.
+        ValueError: If ``a`` and ``b`` have different shapes, or the effective count or a reduction byte stride
+            exceeds the signed 32-bit range.
         IndexError: If ``axis`` is outside the valid range for ``a``.
-        RuntimeError: If ``count`` exceeds the reduction size, array storage devices or data types are incompatible,
+        RuntimeError: If ``count`` is negative or exceeds the reduction size, array storage devices or data types are incompatible,
             or an APIC-recorded call uses an unsupported count or memory layout.
         NotImplementedError: If a non-empty call during APIC recording omits
             ``out``. Also raised if any input or output array has a negative
@@ -1074,11 +1057,6 @@ def array_inner(
     """
     if a.shape != b.shape:
         raise ValueError(f"array_inner() arguments must have the same shape, got {a.shape} and {b.shape}")
-
-    # The native reduction takes the count as a C int. ``b`` has the same shape as ``a``, and ``out``
-    # must have the reduced shape, so neither needs a check of its own.
-    if a._is_large:
-        _raise_large("wp.utils.array_inner()", a)
 
     if a.device != b.device:
         raise RuntimeError(f"A and b array storage devices do not match ({a.device} vs {b.device})")
@@ -1090,10 +1068,7 @@ def array_inner(
         axis = _normalize_array_reduction_axis("array_inner", axis, a.ndim)
 
     max_count = a.size if axis is None else a.shape[axis]
-    if count is None:
-        count = max_count
-    elif count > max_count:
-        raise RuntimeError(f"array_inner() count must not exceed {max_count}, got {count}")
+    count = _reduction_count(count, max_count, "array_inner", "count")
 
     if axis is None:
         output_shape = (1,)
@@ -1105,8 +1080,10 @@ def array_inner(
     has_reduction_work = count > 0 and all(dim > 0 for dim in output_shape)
     type_size = wp._src.types.type_size(a.dtype)
     scalar_type = wp._src.types.type_scalar_type(a.dtype)
+    scalar_size = wp._src.types.type_size_in_bytes(scalar_type)
+    reduction_axis = _native_reduction_axis(axis, count, scalar_size, a, b) if has_reduction_work else axis
     requires_copy = False
-    if axis is None and (not a.is_contiguous or not b.is_contiguous):
+    if reduction_axis is None and (not a.is_contiguous or not b.is_contiguous):
         # A shared compact layout pairs the same logical elements in physical order.
         requires_copy = (
             count != a.size
@@ -1117,14 +1094,13 @@ def array_inner(
             )
         )
 
+    if has_reduction_work:
+        stride_axis = reduction_axis if count > 1 else None
+        stride_a = _native_array_stride(a, stride_axis, scalar_size, "array_inner()")
+        stride_b = _native_array_stride(b, stride_axis, scalar_size, "array_inner()")
+
     apic_capture = context._get_apic_capture_for_device(a.device)
     if apic_capture is not None:
-        if count < 0:
-            raise RuntimeError("APIC capture does not support array_inner() with a negative count")
-        if count > _APIC_REDUCTION_INT_MAX:
-            raise RuntimeError(
-                f"APIC capture does not support array_inner() with a count greater than {_APIC_REDUCTION_INT_MAX}"
-            )
         if has_reduction_work and out is None:
             raise NotImplementedError("APIC capture requires array_inner() to receive an explicit out array")
         has_negative_stride = any(stride < 0 for stride in a.strides) or any(stride < 0 for stride in b.strides)
@@ -1153,17 +1129,15 @@ def array_inner(
 
     if apic_capture is not None:
         if has_reduction_work:
-            scalar_size = wp._src.types.type_size_in_bytes(scalar_type)
-            _validate_apic_array_reduction_layout("array_inner", (a, b), out, axis, output_shape, scalar_size)
-        elif count == 0 and not out.is_contiguous:
-            # out.zero_() needs this descriptor: build it before tracking, so a rejected stride
-            # leaves the capture untouched
+            _validate_apic_array_reduction_layout("array_inner", (a, b), out, reduction_axis, output_shape, scalar_size)
+        elif out.size and not out.is_contiguous:
+            # Build the descriptor needed by out.zero_() before tracking any array.
             out.__ctype__()
         apic_capture.track_array(a)
         apic_capture.track_array(b)
         apic_capture.track_array(out)
 
-    if count == 0:
+    if not has_reduction_work:
         if axis is None and host_return:
             return 0.0
         out.zero_()
@@ -1188,8 +1162,6 @@ def array_inner(
         if requires_copy:
             a = a.contiguous()
             b = b.contiguous()
-        stride_a = wp._src.types.type_size_in_bytes(a.dtype)
-        stride_b = wp._src.types.type_size_in_bytes(b.dtype)
         with _cuda_device_scope(a.device):
             status = native_func(a.ptr, b.ptr, out.ptr, count, stride_a, stride_b, type_size)
             if a.device.is_cuda and not status:
@@ -1198,13 +1170,6 @@ def array_inner(
         if host_return:
             return out.numpy()[0]
         return out
-
-    # a single value per reduction only reads index 0, so its strides don't matter
-    stride_a = a.strides[axis] if count > 1 else 0
-    stride_b = b.strides[axis] if count > 1 else 0
-    # an empty output never calls into native code, so its strides don't matter either
-    if out.size > 0:
-        _check_native_strides("array_inner", stride_a, stride_b)
 
     with _cuda_device_scope(a.device):
         for idx in np.ndindex(output_shape):
@@ -1294,18 +1259,19 @@ def array_cast(in_array: warp.array, out_array: warp.array, count: int | None = 
         If the input and output arrays have the same data type, this function will
         simply copy the data without any conversion.
     """
-    if in_array._is_large or out_array._is_large:
-        _raise_large("wp.utils.array_cast()", in_array, out_array)
-
     if in_array.device != out_array.device:
         raise RuntimeError(f"Array storage devices do not match ({in_array.device} vs {out_array.device})")
 
     in_array_data_shape = getattr(in_array.dtype, "_shape_", ())
     out_array_data_shape = getattr(out_array.dtype, "_shape_", ())
 
+    if count is not None:
+        count = operator.index(count)
+
     if in_array.ndim != out_array.ndim or in_array_data_shape != out_array_data_shape:
-        # Number of dimensions or data type shape do not match.
-        # Flatten arrays and do cast at the scalar level
+        # Reinterpreting the storage as a dense scalar array requires contiguous operands.
+        if not (in_array.is_contiguous and out_array.is_contiguous):
+            raise RuntimeError("Casting between different ranks or element shapes requires contiguous arrays")
         in_array = in_array.flatten()
         out_array = out_array.flatten()
 
@@ -1346,8 +1312,9 @@ def array_cast(in_array: warp.array, out_array: warp.array, count: int | None = 
         dim = in_array.shape
 
     if in_array.dtype == out_array.dtype:
-        # Same data type, can simply copy
-        wp.copy(dest=out_array, src=in_array, count=count)
+        # wp.copy interprets a zero count as a full-buffer copy.
+        if count:
+            wp.copy(dest=out_array, src=in_array, count=count)
         return
 
     if in_array.ndim > 1 and in_array.shape != out_array.shape:
@@ -1358,6 +1325,9 @@ def array_cast(in_array: warp.array, out_array: warp.array, count: int | None = 
             f"Cast count ({count}) exceeds the input size ({in_array.size}) or output size ({out_array.size})"
         )
 
+    for arr in (in_array, out_array):
+        if arr._is_large:
+            raise wp._src.types.large_array_error(arr, "wp.utils.array_cast()")
     wp.launch(kernel=_array_cast_kernels[in_array.ndim], dim=dim, inputs=[out_array, in_array], device=out_array.device)
 
 

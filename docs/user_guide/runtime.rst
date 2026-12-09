@@ -254,7 +254,9 @@ annotate its parameter as :class:`wp.largearray[dtype] <warp.largearray>` and ge
 
 The same kernel accepts larger arrays. The element type must match the annotation and the byte
 stride must fit in a signed 32-bit integer. Use the same annotation in any Warp function that
-receives the array. Reads, writes, atomics, and differentiation through kernels are supported.
+receives the array. Use ``wp.largearray[Any]`` with ``Any`` from ``typing`` to specialize a kernel
+on the argument's element type at launch. Reads, writes, atomics, and differentiation through
+kernels are supported.
 
 Inside a kernel, ``len(x)`` and ``x.shape[0]`` return ``wp.int64`` for a ``wp.largearray`` parameter.
 On the host, both return Python integers for the ``wp.array`` object. Integer literals in kernels
@@ -263,8 +265,13 @@ default to 32 bits, so use explicit 64-bit values for large indices and when doi
 exceeds the per-axis limits of :func:`wp.tid() <warp._src.lang.tid>`. Slicing a ``wp.largearray``
 inside a kernel is unsupported at any length.
 
-Operations that use 32-bit array sizes, including Python slicing, reshaping, and some utilities,
-reject arrays above :math:`2^{31}-1` elements. Use :func:`wp.copy() <warp.copy>` for contiguous
+In Python, slicing and reshaping require the source extent to fit in a signed 32-bit integer.
+For example, ``x[0:4]`` raises if ``x`` has more than :math:`2^{31}-1` elements.
+
+:func:`wp.utils.array_scan() <warp.utils.array_scan>` has a limit of :math:`2^{31}-1` elements
+across all dimensions. Sorts, run-length encoding, and reductions can process a bounded prefix
+of a larger array when their counts and native strides fit. For example,
+``wp.utils.array_sum(x, value_count=1024)`` sums the first 1024 elements of a one-dimensional array. Use :func:`wp.copy() <warp.copy>` for contiguous
 arrays or a kernel on the tape for a differentiable copy.
 
 Standard CUDA graph capture is supported. APIC capture, including CPU graph capture, is
@@ -2042,7 +2049,7 @@ Important CPU graph behavior and current limitations:
 - :func:`wp.utils.array_sum() <warp.utils.array_sum>` and
   :func:`wp.utils.array_inner() <warp.utils.array_inner>` require an explicit
   ``out`` array for non-empty calls during CPU graph capture. Explicit counts, composite dtypes,
-  and positive-stride axis reductions are recorded; negative strides raise
+  and positive-stride one-dimensional and axis reductions are recorded; negative strides raise
   :exc:`NotImplementedError`, and negative counts raise :exc:`RuntimeError`.
   Counts and reduction strides must fit a signed 32-bit integer, and participating
   addresses and layout strides must be aligned to the reduction's scalar type.
@@ -2178,8 +2185,8 @@ readback and remains unavailable during graph capture.
 During a matching-device CUDA ``apic=True`` capture, non-empty calls to
 :func:`wp.utils.array_sum() <warp.utils.array_sum>` and
 :func:`wp.utils.array_inner() <warp.utils.array_inner>` require an explicit
-``out`` array. Explicit counts, composite dtypes, and positive-stride axis reductions are
-recorded. A negative count raises :exc:`RuntimeError` in that capture, and any negative input
+``out`` array. Explicit counts, composite dtypes, and positive-stride one-dimensional and axis
+reductions are recorded. A negative count raises :exc:`RuntimeError` in that capture, and any negative input
 or output stride raises :exc:`NotImplementedError`, including for a zero-count call. Counts and
 reduction strides must fit a signed 32-bit integer, and participating addresses and layout
 strides must be aligned to the reduction's scalar type.

@@ -11290,7 +11290,8 @@ def pack_arg(kernel, arg_type, arg_name, value, device, adjoint=False):
             try:
                 return value.__ctype__()
             except ValueError as e:
-                # e.g. a large array passed to a parameter that uses the 32-bit descriptor
+                if expected_family is not warp.array or not value._is_large:
+                    raise
                 adj = "adjoint " if adjoint else ""
                 raise RuntimeError(f"Error launching kernel '{kernel.key}', {adj}argument '{arg_name}': {e}") from e
         try:
@@ -15817,11 +15818,11 @@ def copy(
         ):
             raise RuntimeError("Copying to/from Fabric arrays of arrays is not supported")
 
-        # __ctype__() rejects an exact wp.array that is too large; a subclass's own __ctype__() may not
+        # A subclass can return a prepacked descriptor, bypassing the array_t constructor.
         if type(src_nc) is not warp.array and isinstance(src_nc, warp.array):
-            warp._src.types._reject_large_subclass(src_nc)
+            warp._src.types._check_array_descriptor_layout(src_nc.shape, src_nc.strides)
         if type(dest_nc) is not warp.array and isinstance(dest_nc, warp.array):
-            warp._src.types._reject_large_subclass(dest_nc)
+            warp._src.types._check_array_descriptor_layout(dest_nc.shape, dest_nc.strides)
         src_desc = src_nc.__ctype__()
         dst_desc = dest_nc.__ctype__()
         src_ptr = ctypes.pointer(src_desc)
