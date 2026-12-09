@@ -13,7 +13,7 @@ HPC users want to work with 1-D Warp arrays that hold more than 2³¹ − 1 elem
 Before this work, Warp could not do this:
 
 - The native array descriptor `array_t` (`warp/native/array.h`, mirrored by `array_t` in `warp/_src/types.py`) stores `shape` and `strides` as `int32[4]`. `check_array_shape()` rejected any dimension of 2³¹ or more.
-- Kernel indexing functions (`index()`, `adj_index()`, `adj_address()`, atomics) take `int` indices.
+- Ordinary array reads, writes, and atomics take `int` indices in the native kernel interface.
 - `wp.tid()` returns `int`. A kernel that uses it cannot be launched with an extent above 2³¹ (`_TID_MAX_EXTENT` in `warp/_src/codegen.py`).
 
 Two things were already 64-bit and made the feature cheap to add: the per-access byte-offset arithmetic (`byte_offset()` multiplies by a `size_t` stride), and the linear launch index (`launch_bounds_t::size`, the CUDA `_idx`, and the CPU `task_index` are all `size_t`).
@@ -27,7 +27,7 @@ The overriding constraint is that users who do not need large arrays must pay no
 | R1 | A one-dimensional `wp.array` can have up to 2⁶³ − 1 elements. Users create it with the ordinary array constructors. | Must |
 | R2 | A kernel parameter annotated `wp.largearray[dtype]` accepts a one-dimensional `wp.array` of any supported length and the declared dtype. | Must |
 | R2a | A `wp.func` parameter annotated `wp.largearray[dtype]` accepts a `largearray` variable of that type. | Must |
-| R3 | Kernel reads and writes accept integer indices and widen them to `int64` for address computation. Negative indices wrap by the array length. See [Code generation](#code-generation) for the literal-index limitation. | Must |
+| R3 | Kernel reads and writes accept signed and unsigned integer indices and compute a 64-bit byte offset. Negative signed indices wrap by the array length. See [Code generation](#code-generation) for the literal-index limitation. | Must |
 | R4 | Atomic built-ins work on `largearray` with 64-bit indices. | Must |
 | R5 | `len(x)` on a `largearray` returns `int64`. | Must |
 | R6 | `x.shape[0]` on a `largearray` returns `int64`. | Should |
@@ -84,11 +84,11 @@ wp.launch(axpy, dim=n, inputs=[x, y, 2.0])
 
 At Python scope there is one array class. A `wp.array` already keeps its shape as Python integers, so a large one differs from a small one only in the value of `shape[0]`. This matches what Torch and NumPy users expect: a large allocation just works.
 
-At kernel scope, `wp.largearray[dtype]` selects a separate native descriptor, `largearray_t<T>`, with a 64-bit length and its own overloads of the indexing, adjoint, and atomic functions. This follows the precedent of `indexedarray_t` and the Fabric array types, which are also distinct native types with their own overloads. Because existing kernels never mention `largearray_t`, their generated code and the `array_t` ABI are untouched by construction.
+At kernel scope, `wp.largearray[dtype]` selects a separate native descriptor, `largearray_t<T>`, with a 64-bit length. The descriptor determines the result types of `len(x)` and `x.shape[0]` and how to locate an element. Stores, atomics, and their adjoints share one-index implementations with ordinary arrays. Existing kernels keep the `array_t` ABI.
 
 When a kernel is launched, argument packing chooses the descriptor from the parameter annotation:
 
-- A `largearray` parameter packs any 1-D `wp.array` into a `largearray_t`.
+- A `largearray` parameter packs a matching 1-D `wp.array` with a signed 32-bit byte stride into a `largearray_t`.
 - An `array` parameter packs into `array_t` as before, and raises if the array is too long for it.
 
 The user guide lists supported operations and limits in its [Large Arrays section](../docs/user_guide/runtime.rst).
@@ -97,7 +97,7 @@ The user guide lists supported operations and limits in its [Large Arrays sectio
 
 **Separate Python class (`wp.array64(...)` or `wp.zeros(..., large=True)`).** The first version of this design. Rejected because it forces users to decide at allocation time, doubles the Python-side surface that has to be taught about the new class, and needs duplicate or generic kernels to serve both sizes. Keeping one Python class and letting a `largearray` parameter accept any length removes all three problems.
 
-**The name `wp.array64`.** The annotation was first called `wp.array64[dtype]` and was renamed to `wp.largearray[dtype]` before release. Next to `wp.float64` and `wp.int64`, `array64` reads like "an array of 64-bit elements", and Warp's existing numeric suffixes on `array` (`wp.array1d` to `wp.array4d`) count dimensions. `wp.largearray` follows Warp's pattern for other array kinds (`indexedarray`, `fixedarray`, `fabricarray`) and matches the "large arrays" wording of the user guide and the error messages. The native types were renamed with it (`largearray_t`, `largearray_desc_t`), because the code generator derives the native type name from the Python family class name.
+**The name `wp.array64`.** The annotation was first called `wp.array64[dtype]` and was renamed to `wp.largearray[dtype]` before release. Next to `wp.float64` and `wp.int64`, `array64` reads like "an array of 64-bit elements", and Warp's existing numeric suffixes on `array` (`wp.array1d` to `wp.array4d`) count dimensions. `wp.largearray` follows Warp's pattern for other array kinds (`indexedarray`, `fixedarray`, `fabricarray`) and matches the "large arrays" wording of the user guide and the error messages. The code generator derives the native type name `largearray_t` from the Python family class name.
 
 **Module or kernel compile option** (for example `module_options={"index64": True}`) that widens the descriptor for every array in the module. Rejected because:
 
@@ -110,7 +110,7 @@ The user guide lists supported operations and limits in its [Large Arrays sectio
 
 **Widen `array_t` for everyone**, as Torch does. Rejected by the constraint that existing users must not pay.
 
-**Unsigned 64-bit indices.** Rejected. Signed `int64` keeps negative-index wrapping, matches NumPy's `intp`, and 2⁶³ elements is far beyond any real allocation.
+**Unsigned lengths.** A signed 64-bit length matches the result type of `wp.tid_linear()` and lets negative signed indices wrap by the length. Callers can also index with unsigned integers.
 
 ### Key Implementation Details
 
@@ -129,7 +129,7 @@ The user guide lists supported operations and limits in its [Large Arrays sectio
 
 `array.__ctype__()` builds the 32-bit `array_t` and is the choke point for R10. The guard is split by how often each path runs:
 
-- **`__ctype__()`: a size check in the uncached branch.** Inside `if self.ctype is None:`, the branch that runs only when the descriptor is first built (or rebuilt after a `grad`, `requires_grad` or `retain_grad` change resets `ctype`), `__ctype__()` checks `self.ndim == 1 and self.shape[0] > ARRAY_MAX_EXTENT` and raises `large_array_error(self, "The 32-bit array descriptor")`. The check is in the method body and reads the array's current shape, so it holds however the method is called: bound, through the class (`wp.array.__ctype__(big)`), or through `super().__ctype__()` in a subclass that does not override it. It also catches a `shape` reassigned to a large value **before** the descriptor is first built. A large array never caches a descriptor, so it raises on every call. The cached path (`if self.ctype is None` false, return `self.ctype`), which every later kernel launch uses, is unchanged.
+- **`__ctype__()`: a size check in the uncached branch.** Inside `if self.ctype is None:`, the branch that runs only when the descriptor is first built (or rebuilt after a `grad`, `requires_grad` or `retain_grad` change resets `ctype`), `__ctype__()` checks `self.ndim == 1 and self.shape[0] > ARRAY_MAX_EXTENT` and raises `large_array_error(self, "The 32-bit array descriptor")`. The check is in the method body and reads the array's current shape, so it holds however the method is called: bound, through the class (`wp.array.__ctype__(big)`), or through `super().__ctype__()` in a subclass that does not override it. It also catches a `shape` reassigned to a large value **before** the descriptor is first built. An oversized array raises on every request for the 32-bit descriptor. It can cache its 64-bit descriptor independently. The cached path (`if self.ctype is None` false, return `self.ctype`), which every later kernel launch uses, is unchanged.
 - **Limit:** `shape` is a plain attribute. If it is reassigned to a large value **after** the small descriptor was cached, `__ctype__()` keeps returning the stale cached descriptor, with the old length. This is the same staleness any array has when `shape` is reassigned after its descriptor is built; it does not truncate a length that was large when the descriptor was made.
 - **Host views.** `reshape()` and `view()` check the current shape through `_is_large` before constructing a view. The same check applies to bound and class-level calls and follows the new shape when an array is reinitialized.
 - **Array subclasses that override `__ctype__()`.** Such a subclass may build its own `array_t` from the current shape without calling `super()`, so the check above never runs. `_validate_array_subclass_descriptor()`, which launch packing and struct array fields already call for non-exact `wp.array` instances, rejects a large 1-D array (by current shape, with the test written inline) before inspecting the descriptor. The non-contiguous path of `wp.copy` applies the same current-shape check (`_reject_large_subclass()`) to subclass instances. Exact `wp.array` instances return before this check, so the common launch path is unchanged. Strided `fill_()` checks `_is_large` before requesting a descriptor and builds its own chunk descriptors for large arrays. Other entry points that pass a subclass's descriptor or length to native code (`wp.Mesh`, `wp.HashGrid.build()`, `wp.Bvh`, `wp.indexedarray`) check `_is_large` before the native call.
@@ -172,29 +172,29 @@ Array-derived sizes can cross into native code as lengths, descriptor fields, or
 | `stride` | `int32` | Byte stride, so strided small 1-D arrays still work. Packing raises if a stride does not fit. |
 | `flags` | `uint16` | Same meaning as in `array_t`. |
 
-`largearray_desc_t` also has `explicit operator bool()` (non-null `data`), for `if x:` and `not x` on an optional `wp.largearray` parameter that may be launched with `None`. It is explicit, unlike `array_t`'s implicit `operator T*()`, so a `largearray_t` never converts to a pointer or an integer; codegen emits `bool(x)` where a value must convert by assignment (the first operand of `and`/`or`). The descriptor occupies 32 bytes. Because `largearray` is not allowed in structs or exposed through NumPy structured dtypes, its layout is internal to generated kernels and can change later (for example to add dimensions) without an ABI break. The Python mirror is `warp._src.types.largearray_t`; `array.__ctype64__()` builds and caches it, and the cache is reset everywhere the 32-bit `ctype` cache is reset.
+`largearray_t<T>` occupies 32 bytes. Its explicit conversion to `bool` checks the data pointer for kernel conditions such as `if x:`. The Python mirror is `warp._src.types.largearray_t`. The host array builds and caches it in `__ctype64__()` and invalidates it alongside the 32-bit descriptor when gradient metadata changes.
 
-**`largearray_t` is an alias, not a plain template.** The native type is `template <typename T, int NDim> struct largearray_desc_t` with `static_assert(NDim == 1)`, and `template <typename T> using largearray_t = largearray_desc_t<T, 1>;`. `array.h` has generic `template <template <typename> class A, typename T>` overloads of `address`, `array_store`, every atomic, `len`, and the gradient-free adjoint fallbacks, all taking `int` indices. A one-parameter `template <typename T> struct largearray_t` matched them: an `int32` or `int16` index resolved to the generic `int` overload (forward results correct, but the adjoint picked the gradient-free fallback and dropped gradients silently), and a `uint32` or `uint64` index was ambiguous. A two-parameter template cannot be deduced as `A<T>`, so none of the generic overloads is viable, and each `largearray` call has exactly one candidate whose `int64` parameter takes any integer by value. This was checked with g++, nvcc 12.9 and 13.5, and then through Warp's Clang and NVRTC. The generated type name is still `wp::largearray_t<T>`. A codegen cast was rejected because it would not cover explicit `wp.atomic_*` calls; an overload per integer type was rejected because it would add about eight times as many templates to a header every module parses.
+The one-index `address()` overload selects the element lookup. Ordinary array families convert the index to `int`, preserving their existing indexing semantics. The large-array overload passes the original index to `byte_offset()` through `index()`. For a signed index, the offset calculation widens to `int64` and adds the length when the index is negative. For an unsigned index, the debug bounds check compares unsigned values. Both paths multiply the normalized index by the byte stride in `size_t`. Gradient lookup uses the same offset calculation.
 
-The overload set, in one section at the end of `array.h`, mirrors the 1-D `array_t` functions with `int64 i`: `byte_offset`, `index`, `index_grad`, `address`, `array_store`, the atomic family, `len`, `extract(shape64_t, int)`, `adj_address`, `adj_array_store`, the atomic adjoints, the composite-slot helpers and their adjoints (`array_atomic_*_slot`, `adj_array_store_slot`), and an `element_is_wide_aligned` that returns `false` (wide loads are not specialised for `largearray`). Negative indices wrap and debug builds assert `-n <= i < n`, in `int64`. `FP_VERIFY` uses the index-free variants, because the indexed ones print with `%d`. There is no `adj_len`, since `len` is not differentiable.
+Stores and atomics operate on the resulting element address. In reverse mode, ordinary and large dense arrays accumulate gradients through reads, stores, and additive atomics. An explicit adjoint buffer takes precedence over the forward array's gradient pointer. Store adjoints also honor gradient-buffer ownership and the forward array's `retain_grad` flag. Composite-slot updates use these same descriptor-specific element lookups. Large arrays use scalar element accesses.
 
 #### Built-in registration
 
-The Python built-ins for `largearray` (`address`, `array_store`, the nine atomics, `len`, `extract` on `shape64_t`, and `unot` for `not x`) are `hidden=True` and `export=False`, so they add 14 overloads in total and do not appear in the stubs or the built-in reference. Each is the last entry in its overload list, so every existing call resolves before reaching a `largearray` overload. There is no `view` overload and no multi-index overload.
+In Python, `address`, `array_store`, and each atomic have one declaration. Registration generates concrete overloads from the array family and its supported index counts. The `largearray` family contributes one-index signatures. Each atomic defines its argument names, documentation, and differentiation behavior once. The separate `len` and shape-extraction overloads return `int64`, and `unot` supports the null check. The large-array overloads are hidden from the built-in reference and excluded from exports. Views and multidimensional indexing remain available only for the families that implement them.
 
 #### Code generation
 
-- The index of any integer type is passed by value to the native `int64` parameter; codegen adds no cast.
+- Code generation passes the index expression directly to the native template, which deduces its integer type and preserves signedness through element lookup.
 - **Literals in `int64` arithmetic.** Because Warp types a Python integer literal as `int32` and has strict integer typing, arithmetic between an `int64` value (`wp.tid_linear()`, `len(x)`, `x.shape[0]`, an element of an `int64` array) and a literal is a code-generation error (`Input types must be the same, got ['int64', 'int32']`). `i + 1` and `len(x) - 1` must be written `i + wp.int64(1)` and `len(x) - wp.int64(1)`. This is existing Warp behaviour, but `largearray` code meets it constantly; the user guide calls it out.
 - **Literal indices.** Warp types a Python integer literal as `int32`, so `x[2147483652]` would emit `const wp::int32 var = 2147483652;` and wrap to a negative index. `check_largearray_index()` raises `WarpCodegenError` for an `int32` index with a constant outside the `int32` range. `Adjoint.eval_indices` calls it for `largearray` targets and the atomic overload validates the index before normal or deterministic lowering. It catches a bare literal, a negated literal, a `wp.constant`, and a variable assigned once from a literal (`i = 2147483652; x[i]`), in subscripts, stores, augmented assignments, composite slots and explicit atomics. It does not catch a constant expression (`x[2147483647 + 5]`), a literal copied through a second variable (`j = i`), arithmetic on it (`x[i + 0]`), or a literal assigned in a branch; these wrap silently, as they do for `wp.array`. The general fix, typing out-of-range literals as `int64`, would change generated code for existing kernels and is out of scope. `wp.int64(2147483652)` emits `2147483652ll` and is always correct.
-- **Errors.** These run only after overload resolution has failed, so they cost nothing for code that resolves (`Adjoint._largearray_resolution_error`):
+- **Diagnostics.** Failed overload resolution calls `Adjoint._largearray_resolution_error` for unsupported views, built-ins, and incompatible function parameters. Shape indexing is checked by the `extract` value function, and struct fields are checked at declaration.
   - slicing or partial indexing: `wp.largearray does not support slicing or views.`
   - any other built-in without a `largearray` overload (for example `wp.lower_bound`, `x[0, 1] = v`): `Built-in '<name>' does not support wp.largearray with these arguments.`
   - a user function across the two families: `Couldn't find function overload for '<f>' (wp.largearray and wp.array do not convert to each other). Expected inputs: (...)`.
   - `x.shape[i]` with `i` other than the constant `0`: `wp.largearray has one dimension; its shape can only be indexed with the constant 0.`
   - a struct field annotated `wp.largearray[...]`: `TypeError: wp.largearray is not supported in structs.` (raised when the struct is declared).
 - **Null checks.** `if x:`, `if not x:`, and `x and y` / `x or y` in a condition work on a `wp.largearray` parameter, as for `wp.array`. When the first operand is a `largearray`, `emit_BoolOp` emits `var_out = bool(var_x);`. C++ applies the conversion to subsequent operands of `&&` and `||` directly. `wp.where(x, a, b)` and `a if x else b` (which lowers to `where`) with a `largearray` condition fail with `Built-in 'where' does not support wp.largearray with these arguments.`
-- `largearray` is a closed type inside a kernel: a `wp.array` variable cannot be passed to a `largearray` function parameter, and a `largearray` does not bind to `wp.array` or generic array parameters. The conversion from `wp.array` happens only when a launch packs its arguments. A helper that must serve both types is written once per type.
+- Launch packing is the point where a host `wp.array` can acquire a `largearray_t` descriptor. Inside a kernel, a typed `wp.func` parameter requires the matching descriptor family. A helper annotated with `Any` can serve both families through specialization when its body uses operations supported by both. A helper annotated with `wp.largearray[Any]` can specialize on the element dtype of a large-array argument.
 - Composite element updates (`y[i][1] += v`, `y[i].z = v` on a `largearray[vec3]`) take the same array-slot path as `wp.array`, so their gradients are kept.
 - Feature interactions:
 
@@ -206,7 +206,7 @@ The Python built-ins for `largearray` (`address`, `array_store`, the nine atomic
   | CUDA graph capture (without APIC) | Works. |
   | `wp.config.llvm_cuda`, `verify_autograd_array_access`, recorded launches (`record_cmd`) | Works. |
   | CPU linear-contiguous specialisation | Kernels that take only `largearray` array parameters and use `wp.tid_linear()` can specialize contiguous strides in both passes. |
-  | Deterministic mode | Rejected at code generation (`WarpDeterminismError`) for atomics into a `largearray`, including atomics inside helpers and composite-slot updates. Gradient accumulation into a `largearray` is also rejected. Reads and plain stores with `enable_backward=False` work. Deferred deterministic reductions would need a 64-bit flat index and 64-bit destination counts in the deterministic sort-reduce. |
+  | Deterministic mode | Rejected at code generation (`WarpDeterminismError`) for atomics into a `largearray`, including atomics inside helpers and composite-slot updates. Backward passes that require deferred floating-point gradient accumulation into a `largearray` are also rejected, including accumulation into floating-point struct fields. Reads and plain stores with `enable_backward=False` work. Deferred deterministic reductions would need a 64-bit flat index and 64-bit destination counts in the deterministic sort-reduce. |
   | APIC recording (all CPU graph capture, CUDA `apic=True`) | Rejected: `NotImplementedError: APIC capture does not yet support wp.largearray launch params`. |
   | Wide aligned loads/stores | Not used for `largearray`. |
 
@@ -231,10 +231,11 @@ Large-array kernels use the 64-bit launch index from `wp.tid_linear()` ([GH-2389
 ## Testing Strategy
 
 Compare kernel results and gradients with the equivalent ordinary-array kernel
-or a known result on small arrays. For size validation and descriptor checks,
-use logically large shapes backed by small buffers only on paths that inspect
-metadata or reject the input before accessing it. Routine tests need only small
-allocations.
+or a known result on small arrays. Logically large shapes over small buffers
+exercise metadata checks. For element access, use a zero stride or choose a
+negative index whose wrapped and narrowed values land on distinct elements in
+the backing buffer. The latter detects narrowing in both forward and adjoint
+launches.
 
 - **Shape and launch boundaries (R1, R7, R8).** Check lengths on both sides of
   the 32-bit descriptor limit, the largest signed 64-bit length, and rejection of
