@@ -20,10 +20,6 @@ from warp._src.types import _BvhQueryAabb, _BvhQueryCapsule, _BvhQueryRay, _BvhQ
 
 from .context import add_builtin
 
-# The multi-index and view built-ins below are not registered for wp.largearray, which is 1-D and
-# has no views; its single-index overloads are registered separately, next to each family.
-_array_types_without_largearray = tuple(t for t in array_types if t is not largearray)
-
 
 def seq_check_equal(seq_1, seq_2):
     if not isinstance(seq_1, Sequence) or not isinstance(seq_2, Sequence):
@@ -15103,25 +15099,24 @@ def address_value_func(arg_types: Mapping[str, type], arg_values: Mapping[str, A
     return Reference(arr_type.dtype)
 
 
-for array_type in _array_types_without_largearray:
+def _array_builtin_signatures():
+    """Yield each array family, its generic parameter, and its supported index names."""
+    for family in array_types:
+        arr = fixedarray(dtype=Any) if family is fixedarray else family[Any]
+        yield family, arr, "i" if family is largearray else "ijkl"
+
+
+for family, arr, indices in _array_builtin_signatures():
     add_builtin(
         "address",
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "k": Int, "l": Int},
+        input_types={"arr": arr, **dict.fromkeys(indices, Int)},
         constraint=sametypes,
-        defaults={"j": None, "k": None, "l": None},
+        defaults=dict.fromkeys(indices[1:]),
         hidden=True,
+        export=family is not largearray,
         value_func=address_value_func,
         group="Utility",
     )
-
-add_builtin(
-    "address",
-    input_types={"arr": largearray[Any], "i": Int},
-    hidden=True,
-    export=False,
-    value_func=address_value_func,
-    group="Utility",
-)
 
 
 # does argument checking and type propagation for view()
@@ -15179,21 +15174,13 @@ def view_value_func(arg_types: Mapping[str, type], arg_values: Mapping[str, Any]
     return type(arr_type)(dtype=dtype, ndim=ndim)
 
 
-for array_type in _array_types_without_largearray:
+for family, arr, indices in _array_builtin_signatures():
+    if family is largearray:
+        continue
     add_builtin(
         "view",
-        input_types={
-            "arr": array_type(dtype=Any),
-            "i": Any,
-            "j": Any,
-            "k": Any,
-            "l": Any,
-        },
-        defaults={
-            "j": None,
-            "k": None,
-            "l": None,
-        },
+        input_types={"arr": arr, **dict.fromkeys(indices, Any)},
+        defaults=dict.fromkeys(indices[1:]),
         constraint=sametypes,
         hidden=True,
         value_func=view_value_func,
@@ -15233,53 +15220,18 @@ def array_store_value_func(arg_types: Mapping[str, type], arg_values: Mapping[st
     return None
 
 
-for array_type in _array_types_without_largearray:
-    add_builtin(
-        "array_store",
-        input_types={"arr": array_type(dtype=Any), "i": Int, "value": Any},
-        constraint=sametypes,
-        hidden=True,
-        value_func=array_store_value_func,
-        skip_replay=True,
-        group="Utility",
-    )
-    add_builtin(
-        "array_store",
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "value": Any},
-        constraint=sametypes,
-        hidden=True,
-        value_func=array_store_value_func,
-        skip_replay=True,
-        group="Utility",
-    )
-    add_builtin(
-        "array_store",
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "k": Int, "value": Any},
-        constraint=sametypes,
-        hidden=True,
-        value_func=array_store_value_func,
-        skip_replay=True,
-        group="Utility",
-    )
-    add_builtin(
-        "array_store",
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "k": Int, "l": Int, "value": Any},
-        constraint=sametypes,
-        hidden=True,
-        value_func=array_store_value_func,
-        skip_replay=True,
-        group="Utility",
-    )
-
-add_builtin(
-    "array_store",
-    input_types={"arr": largearray[Any], "i": Int, "value": Any},
-    hidden=True,
-    export=False,
-    value_func=array_store_value_func,
-    skip_replay=True,
-    group="Utility",
-)
+for family, arr, indices in _array_builtin_signatures():
+    for rank in range(1, len(indices) + 1):
+        add_builtin(
+            "array_store",
+            input_types={"arr": arr, **dict.fromkeys(indices[:rank], Int), "value": Any},
+            constraint=sametypes,
+            hidden=True,
+            export=family is not largearray,
+            value_func=array_store_value_func,
+            skip_replay=True,
+            group="Utility",
+        )
 
 
 # does argument checking for store()
@@ -15452,71 +15404,9 @@ def atomic_op_dispatch_func(input_types: Mapping[str, type], return_type: Any, a
     return (func_args, template_args)
 
 
-for array_type in _array_types_without_largearray:
-    # don't list fixed or indexed array operations explicitly in docs
-    hidden = array_type in (indexedarray, fixedarray)
-
-    add_builtin(
-        "atomic_add",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("add"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically adds ``value`` onto ``arr[i]`` and returns the original value of ``arr[i]``.
-
-        This function is automatically invoked when using the syntax ``arr[i] += value``.""",
-        group="Utility",
-        skip_replay=True,
-    )
-    add_builtin(
-        "atomic_add",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("add"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically adds ``value`` onto ``arr[i,j]`` and returns the original value of ``arr[i,j]``.
-
-        This function is automatically invoked when using the syntax ``arr[i,j] += value``.""",
-        group="Utility",
-        skip_replay=True,
-    )
-    add_builtin(
-        "atomic_add",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "k": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("add"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically adds ``value`` onto ``arr[i,j,k]`` and returns the original value of ``arr[i,j,k]``.
-
-        This function is automatically invoked when using the syntax ``arr[i,j,k] += value``.""",
-        group="Utility",
-        skip_replay=True,
-    )
-    add_builtin(
-        "atomic_add",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "k": Int, "l": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("add"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically adds ``value`` onto ``arr[i,j,k,l]`` and returns the original value of ``arr[i,j,k,l]``.
-
-        This function is automatically invoked when using the syntax ``arr[i,j,k,l] += value``.""",
-        group="Utility",
-        skip_replay=True,
-    )
-
-    add_builtin(
-        "atomic_sub",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("sub"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically subtract a value from an array element in place.
+def _atomic_sub_doc(indices):
+    if len(indices) == 1:
+        return """Atomically subtract a value from an array element in place.
 
         For composite dtypes (vectors, matrices, quaternions, and transforms),
         the update is atomic only per component. Another thread can observe
@@ -15552,527 +15442,103 @@ for array_type in _array_types_without_largearray:
         Returns:
             The value of ``arr[i]`` before this update. For composite dtypes, the
             result may not equal any value that ``arr[i]`` held at a single
-            point in time.""",
-        group="Utility",
-        skip_replay=True,
+            point in time."""
+
+    ordinals = ("First", "Second", "Third", "Fourth")
+    index_args = "\n            ".join(
+        f"{i}: {ordinal} index of the element." for i, ordinal in zip(indices, ordinals, strict=False)
     )
-    add_builtin(
-        "atomic_sub",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("sub"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically subtract a value from an array element in place.
+    return f"""Atomically subtract a value from an array element in place.
 
         See the ``wp.atomic_sub(arr, i, value)`` overload for dtype, atomicity,
         determinism, and autodiff details.
 
         Args:
             arr: Array containing the element to update.
-            i: First index of the element.
-            j: Second index of the element.
+            {index_args}
             value: Amount to subtract. ``value`` must have the same dtype as
                 ``arr``.
 
         Returns:
-            The value of ``arr[i,j]`` before this update.""",
-        group="Utility",
-        skip_replay=True,
-    )
-    add_builtin(
-        "atomic_sub",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "k": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("sub"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically subtract a value from an array element in place.
+            The value of ``arr[{",".join(indices)}]`` before this update."""
 
-        See the ``wp.atomic_sub(arr, i, value)`` overload for dtype, atomicity,
-        determinism, and autodiff details.
 
-        Args:
-            arr: Array containing the element to update.
-            i: First index of the element.
-            j: Second index of the element.
-            k: Third index of the element.
-            value: Amount to subtract. ``value`` must have the same dtype as
-                ``arr``.
+def _add_array_atomic(op, doc, *, compare=False, is_differentiable=True):
+    value_args = {"compare": Any, "value": Any} if compare else {"value": Any}
+    value_func = create_atomic_op_value_func(op)
+    for family, arr, indices in _array_builtin_signatures():
+        for rank in range(1, len(indices) + 1):
+            index_names = indices[:rank]
+            add_builtin(
+                f"atomic_{op}",
+                input_types={"arr": arr, **dict.fromkeys(index_names, Int), **value_args},
+                constraint=atomic_op_constraint,
+                value_func=value_func,
+                dispatch_func=atomic_op_dispatch_func,
+                doc=doc(index_names) if callable(doc) else doc.format(indices=",".join(index_names)),
+                hidden=family in (indexedarray, fixedarray, largearray),
+                export=family is not largearray,
+                group="Utility",
+                skip_replay=True,
+                is_differentiable=is_differentiable,
+            )
 
-        Returns:
-            The value of ``arr[i,j,k]`` before this update.""",
-        group="Utility",
-        skip_replay=True,
-    )
-    add_builtin(
-        "atomic_sub",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "k": Int, "l": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("sub"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically subtract a value from an array element in place.
 
-        See the ``wp.atomic_sub(arr, i, value)`` overload for dtype, atomicity,
-        determinism, and autodiff details.
+_add_array_atomic(
+    "add",
+    """Atomically adds ``value`` onto ``arr[{indices}]`` and returns the original value of ``arr[{indices}]``.
 
-        Args:
-            arr: Array containing the element to update.
-            i: First index of the element.
-            j: Second index of the element.
-            k: Third index of the element.
-            l: Fourth index of the element.
-            value: Amount to subtract. ``value`` must have the same dtype as
-                ``arr``.
-
-        Returns:
-            The value of ``arr[i,j,k,l]`` before this update.""",
-        group="Utility",
-        skip_replay=True,
-    )
-
-    add_builtin(
-        "atomic_min",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("min"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Compute the minimum of ``value`` and ``arr[i]``, atomically update the array, and return the old value.
+        This function is automatically invoked when using the syntax ``arr[{indices}] += value``.""",
+)
+_add_array_atomic("sub", _atomic_sub_doc)
+_add_array_atomic(
+    "min",
+    """Compute the minimum of ``value`` and ``arr[{indices}]``, atomically update the array, and return the old value.
 
         The operation is only atomic on a per-component basis for vectors and matrices.""",
-        group="Utility",
-        skip_replay=True,
-    )
-    add_builtin(
-        "atomic_min",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("min"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Compute the minimum of ``value`` and ``arr[i,j]``, atomically update the array, and return the old value.
+)
+_add_array_atomic(
+    "max",
+    """Compute the maximum of ``value`` and ``arr[{indices}]``, atomically update the array, and return the old value.
 
         The operation is only atomic on a per-component basis for vectors and matrices.""",
-        group="Utility",
-        skip_replay=True,
-    )
-    add_builtin(
-        "atomic_min",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "k": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("min"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Compute the minimum of ``value`` and ``arr[i,j,k]``, atomically update the array, and return the old value.
-
-        The operation is only atomic on a per-component basis for vectors and matrices.""",
-        group="Utility",
-        skip_replay=True,
-    )
-    add_builtin(
-        "atomic_min",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "k": Int, "l": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("min"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Compute the minimum of ``value`` and ``arr[i,j,k,l]``, atomically update the array, and return the old value.
-
-        The operation is only atomic on a per-component basis for vectors and matrices.""",
-        group="Utility",
-        skip_replay=True,
-    )
-
-    add_builtin(
-        "atomic_max",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("max"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Compute the maximum of ``value`` and ``arr[i]``, atomically update the array, and return the old value.
-
-        The operation is only atomic on a per-component basis for vectors and matrices.""",
-        group="Utility",
-        skip_replay=True,
-    )
-    add_builtin(
-        "atomic_max",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("max"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Compute the maximum of ``value`` and ``arr[i,j]``, atomically update the array, and return the old value.
-
-        The operation is only atomic on a per-component basis for vectors and matrices.""",
-        group="Utility",
-        skip_replay=True,
-    )
-    add_builtin(
-        "atomic_max",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "k": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("max"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Compute the maximum of ``value`` and ``arr[i,j,k]``, atomically update the array, and return the old value.
-
-        The operation is only atomic on a per-component basis for vectors and matrices.""",
-        group="Utility",
-        skip_replay=True,
-    )
-    add_builtin(
-        "atomic_max",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "k": Int, "l": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("max"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Compute the maximum of ``value`` and ``arr[i,j,k,l]``, atomically update the array, and return the old value.
-
-        The operation is only atomic on a per-component basis for vectors and matrices.""",
-        group="Utility",
-        skip_replay=True,
-    )
-
-    add_builtin(
-        "atomic_cas",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "compare": Any, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("cas"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically compare and swap ``value`` with ``arr[i]`` if ``arr[i]`` equals ``compare``, and return the old value.
+)
+_add_array_atomic(
+    "cas",
+    """Atomically compare and swap ``value`` with ``arr[{indices}]`` if ``arr[{indices}]`` equals ``compare``, and return the old value.
 
         For float32 and float64, comparison uses bitwise equality rather than numerical equality.
 
         The operation is only atomic on a per-component basis for vectors and matrices.""",
-        group="Utility",
-        skip_replay=True,
-        is_differentiable=False,
-    )
-    add_builtin(
-        "atomic_cas",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "compare": Any, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("cas"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically compare and swap ``value`` with ``arr[i,j]`` if ``arr[i,j]`` equals ``compare``, and return the old value.
-
-        For float32 and float64, comparison uses bitwise equality rather than numerical equality.
+    compare=True,
+    is_differentiable=False,
+)
+_add_array_atomic(
+    "exch",
+    """Atomically exchange ``value`` with ``arr[{indices}]`` and return the old value.
 
         The operation is only atomic on a per-component basis for vectors and matrices.""",
-        group="Utility",
-        skip_replay=True,
-        is_differentiable=False,
-    )
-    add_builtin(
-        "atomic_cas",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "k": Int, "compare": Any, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("cas"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically compare and swap ``value`` with ``arr[i,j,k]`` if ``arr[i,j,k]`` equals ``compare``, and return the old value.
+    is_differentiable=False,
+)
+_add_array_atomic(
+    "and",
+    """Atomically performs a bitwise AND between ``value`` and ``arr[{indices}]``, atomically update the array, and return the old value.
 
-        For float32 and float64, comparison uses bitwise equality rather than numerical equality.
+        This function is automatically invoked when using the syntax ``arr[{indices}] &= value``.""",
+    is_differentiable=False,
+)
+_add_array_atomic(
+    "or",
+    """Atomically performs a bitwise OR between ``value`` and ``arr[{indices}]``, atomically update the array, and return the old value.
 
-        The operation is only atomic on a per-component basis for vectors and matrices.""",
-        group="Utility",
-        skip_replay=True,
-        is_differentiable=False,
-    )
-    add_builtin(
-        "atomic_cas",
-        hidden=hidden,
-        input_types={
-            "arr": array_type(dtype=Any),
-            "i": Int,
-            "j": Int,
-            "k": Int,
-            "l": Int,
-            "compare": Any,
-            "value": Any,
-        },
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("cas"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically compare and swap ``value`` with ``arr[i,j,k,l]`` if ``arr[i,j,k,l]`` equals ``compare``, and return the old value.
+        This function is automatically invoked when using the syntax ``arr[{indices}] |= value``.""",
+    is_differentiable=False,
+)
+_add_array_atomic(
+    "xor",
+    """Atomically performs a bitwise XOR between ``value`` and ``arr[{indices}]``, atomically update the array, and return the old value.
 
-        For float32 and float64, comparison uses bitwise equality rather than numerical equality.
-
-        The operation is only atomic on a per-component basis for vectors and matrices.""",
-        group="Utility",
-        skip_replay=True,
-        is_differentiable=False,
-    )
-
-    add_builtin(
-        "atomic_exch",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("exch"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically exchange ``value`` with ``arr[i]`` and return the old value.
-
-        The operation is only atomic on a per-component basis for vectors and matrices.""",
-        group="Utility",
-        skip_replay=True,
-        is_differentiable=False,
-    )
-    add_builtin(
-        "atomic_exch",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("exch"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically exchange ``value`` with ``arr[i,j]`` and return the old value.
-
-        The operation is only atomic on a per-component basis for vectors and matrices.""",
-        group="Utility",
-        skip_replay=True,
-        is_differentiable=False,
-    )
-    add_builtin(
-        "atomic_exch",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "k": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("exch"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically exchange ``value`` with ``arr[i,j,k]`` and return the old value.
-
-        The operation is only atomic on a per-component basis for vectors and matrices.""",
-        group="Utility",
-        skip_replay=True,
-        is_differentiable=False,
-    )
-    add_builtin(
-        "atomic_exch",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "k": Int, "l": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("exch"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically exchange ``value`` with ``arr[i,j,k,l]`` and return the old value.
-
-        The operation is only atomic on a per-component basis for vectors and matrices.""",
-        group="Utility",
-        skip_replay=True,
-        is_differentiable=False,
-    )
-
-    add_builtin(
-        "atomic_and",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("and"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically performs a bitwise AND between ``value`` and ``arr[i]``, atomically update the array, and return the old value.
-
-        This function is automatically invoked when using the syntax ``arr[i] &= value``.""",
-        group="Utility",
-        skip_replay=True,
-        is_differentiable=False,
-    )
-    add_builtin(
-        "atomic_and",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("and"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically performs a bitwise AND between ``value`` and ``arr[i,j]``, atomically update the array, and return the old value.
-
-        This function is automatically invoked when using the syntax ``arr[i,j] &= value``.""",
-        group="Utility",
-        skip_replay=True,
-        is_differentiable=False,
-    )
-    add_builtin(
-        "atomic_and",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "k": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("and"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically performs a bitwise AND between ``value`` and ``arr[i,j,k]``, atomically update the array, and return the old value.
-
-        This function is automatically invoked when using the syntax ``arr[i,j,k] &= value``.""",
-        group="Utility",
-        skip_replay=True,
-        is_differentiable=False,
-    )
-    add_builtin(
-        "atomic_and",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "k": Int, "l": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("and"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically performs a bitwise AND between ``value`` and ``arr[i,j,k,l]``, atomically update the array, and return the old value.
-
-        This function is automatically invoked when using the syntax ``arr[i,j,k,l] &= value``.""",
-        group="Utility",
-        skip_replay=True,
-        is_differentiable=False,
-    )
-
-    add_builtin(
-        "atomic_or",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("or"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically performs a bitwise OR between ``value`` and ``arr[i]``, atomically update the array, and return the old value.
-
-        This function is automatically invoked when using the syntax ``arr[i] |= value``.""",
-        group="Utility",
-        skip_replay=True,
-        is_differentiable=False,
-    )
-    add_builtin(
-        "atomic_or",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("or"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically performs a bitwise OR between ``value`` and ``arr[i,j]``, atomically update the array, and return the old value.
-
-        This function is automatically invoked when using the syntax ``arr[i,j] |= value``.""",
-        group="Utility",
-        skip_replay=True,
-        is_differentiable=False,
-    )
-    add_builtin(
-        "atomic_or",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "k": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("or"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically performs a bitwise OR between ``value`` and ``arr[i,j,k]``, atomically update the array, and return the old value.
-
-        This function is automatically invoked when using the syntax ``arr[i,j,k] |= value``.""",
-        group="Utility",
-        skip_replay=True,
-        is_differentiable=False,
-    )
-    add_builtin(
-        "atomic_or",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "k": Int, "l": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("or"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically performs a bitwise OR between ``value`` and ``arr[i,j,k,l]``, atomically update the array, and return the old value.
-
-        This function is automatically invoked when using the syntax ``arr[i,j,k,l] |= value``.""",
-        group="Utility",
-        skip_replay=True,
-        is_differentiable=False,
-    )
-
-    add_builtin(
-        "atomic_xor",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("xor"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically performs a bitwise XOR between ``value`` and ``arr[i]``, atomically update the array, and return the old value.
-
-        This function is automatically invoked when using the syntax ``arr[i] ^= value``.""",
-        group="Utility",
-        skip_replay=True,
-        is_differentiable=False,
-    )
-    add_builtin(
-        "atomic_xor",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("xor"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically performs a bitwise XOR between ``value`` and ``arr[i,j]``, atomically update the array, and return the old value.
-
-        This function is automatically invoked when using the syntax ``arr[i,j] ^= value``.""",
-        group="Utility",
-        skip_replay=True,
-        is_differentiable=False,
-    )
-    add_builtin(
-        "atomic_xor",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "k": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("xor"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically performs a bitwise XOR between ``value`` and ``arr[i,j,k]``, atomically update the array, and return the old value.
-
-        This function is automatically invoked when using the syntax ``arr[i,j,k] ^= value``.""",
-        group="Utility",
-        skip_replay=True,
-        is_differentiable=False,
-    )
-    add_builtin(
-        "atomic_xor",
-        hidden=hidden,
-        input_types={"arr": array_type(dtype=Any), "i": Int, "j": Int, "k": Int, "l": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func("xor"),
-        dispatch_func=atomic_op_dispatch_func,
-        doc="""Atomically performs a bitwise XOR between ``value`` and ``arr[i,j,k,l]``, atomically update the array, and return the old value.
-
-        This function is automatically invoked when using the syntax ``arr[i,j,k,l] ^= value``.""",
-        group="Utility",
-        skip_replay=True,
-        is_differentiable=False,
-    )
-
-# wp.largearray: single-index overloads only, hidden from the docs like the indexed array ones.
-for _op, _is_differentiable in (
-    ("add", True),
-    ("sub", True),
-    ("min", True),
-    ("max", True),
-    ("exch", False),
-    ("and", False),
-    ("or", False),
-    ("xor", False),
-):
-    add_builtin(
-        f"atomic_{_op}",
-        hidden=True,
-        export=False,
-        input_types={"arr": largearray[Any], "i": Int, "value": Any},
-        constraint=atomic_op_constraint,
-        value_func=create_atomic_op_value_func(_op),
-        dispatch_func=atomic_op_dispatch_func,
-        group="Utility",
-        skip_replay=True,
-        is_differentiable=_is_differentiable,
-    )
-
-add_builtin(
-    "atomic_cas",
-    hidden=True,
-    export=False,
-    input_types={"arr": largearray[Any], "i": Int, "compare": Any, "value": Any},
-    constraint=atomic_op_constraint,
-    value_func=create_atomic_op_value_func("cas"),
-    dispatch_func=atomic_op_dispatch_func,
-    group="Utility",
-    skip_replay=True,
+        This function is automatically invoked when using the syntax ``arr[{indices}] ^= value``.""",
     is_differentiable=False,
 )
 

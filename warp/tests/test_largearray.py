@@ -335,6 +335,23 @@ def test_index_types(test, device):
             np.testing.assert_array_equal(x.grad.numpy(), [0.0, 2.0])
 
 
+def test_wide_negative_index(test, device):
+    # With this logical length, 1 - 2**32 wraps to element 3. Narrowing it to int32
+    # would select element 1. Both fit in the backing buffers in both passes.
+    def large_view(backing):
+        return wp.array(ptr=backing.ptr, shape=(2**32 + 2,), dtype=backing.dtype, device=device)
+
+    x = wp.array([0.0, 2.0, 0.0, 5.0], dtype=float, device=device)
+    y = wp.zeros_like(x)
+    dx = wp.zeros_like(x)
+    dy = wp.array([0.0, 0.0, 0.0, 1.0], dtype=float, device=device)
+    inputs = [large_view(x), large_view(y), wp.int64(1 - 2**32)]
+    wp.launch(_rw_at, dim=1, inputs=inputs, device=device)
+    wp.launch(_rw_at, dim=1, inputs=inputs, adj_inputs=[large_view(dx), large_view(dy), 0], adjoint=True, device=device)
+    np.testing.assert_array_equal(y.numpy(), [0.0, 0.0, 0.0, 11.0])
+    np.testing.assert_array_equal(dx.numpy(), [0.0, 0.0, 0.0, 2.0])
+
+
 @wp.kernel
 def _negative(x: wp.largearray[float], out: wp.array[float]):
     out[0] = x[-1]
@@ -1165,6 +1182,7 @@ for test_func in (
     test_array_length_overloads,
     test_read_write,
     test_index_types,
+    test_wide_negative_index,
     test_negative_index,
     test_shape_type_errors,
     test_large_literal_index_rejected,

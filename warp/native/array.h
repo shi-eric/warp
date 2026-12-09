@@ -29,7 +29,7 @@ namespace wp {
 
 #define FP_VERIFY_FWD_1(value) \
     if (!isfinite(value)) { \
-        printf("%s:%d - %s(arr, %d) ", __FILE__, __LINE__, __FUNCTION__, i); \
+        printf("%s:%d - %s(arr, %lld) ", __FILE__, __LINE__, __FUNCTION__, static_cast<long long>(i)); \
         FP_ASSERT_FWD(value) \
     }
 
@@ -61,7 +61,7 @@ namespace wp {
 #define FP_VERIFY_ADJ_1(value, adj_value) \
     if (!isfinite(value) || !isfinite(adj_value)) \
     { \
-        printf("%s:%d - %s(arr, %d) ",  __FILE__, __LINE__, __FUNCTION__, i); \
+        printf("%s:%d - %s(arr, %lld) ", __FILE__, __LINE__, __FUNCTION__, static_cast<long long>(i)); \
         FP_ASSERT_ADJ(value, adj_value); \
     }
 
@@ -306,14 +306,8 @@ struct shape64_t {
 // Descriptor of a 1-D array with a 64-bit length, passed to kernel parameters annotated
 // `wp.largearray[...]`. Must match largearray_t in types.py. Its layout is internal to generated
 // kernels: it is never stored in structs or exchanged through NumPy structured dtypes.
-//
-// The extra template parameter excludes this descriptor from the generic
-// `template <typename> class A` overloads, which take int indices and can drop gradients.
-// Its indexing overloads preserve the caller's index width and signedness.
-template <typename T, int NDim> struct largearray_desc_t {
-    static_assert(NDim == 1, "largearray_t is 1-D only");
-
-    CUDA_CALLABLE inline largearray_desc_t()
+template <typename T> struct largearray_t {
+    CUDA_CALLABLE inline largearray_t()
         : data(nullptr)
         , grad(nullptr)
         , shape()
@@ -334,8 +328,6 @@ template <typename T, int NDim> struct largearray_desc_t {
     int32 stride;  // byte stride between consecutive elements
     uint16_t flags;
 };
-
-template <typename T> using largearray_t = largearray_desc_t<T, 1>;
 
 
 // Required when compiling adjoints.
@@ -526,6 +518,46 @@ template <typename T> CUDA_CALLABLE inline size_t byte_offset(const array_t<T>& 
     assert(l >= 0 && l < arr.shape[3]);
 
     return i * stride(arr, 0) + j * stride(arr, 1) + k * stride(arr, 2) + l * stride(arr, 3);
+}
+
+CUDA_CALLABLE inline int64 extract(const shape64_t& s, int i) { return s[i]; }
+
+template <typename T> CUDA_CALLABLE inline int64 len(const largearray_t<T>& a) { return a.shape[0]; }
+
+template <typename T, typename Index> CUDA_CALLABLE inline int64 byte_offset(const largearray_t<T>& arr, Index i)
+{
+    constexpr bool is_unsigned = Index(-1) > Index(0);
+    if constexpr (is_unsigned) {
+        assert(uint64(i) < uint64(arr.shape[0]));
+        return int64(i) * arr.stride;
+    } else {
+        const int64 signed_index = i;
+        assert(signed_index >= -arr.shape[0] && signed_index < arr.shape[0]);
+        const int64 wrapped_index = signed_index < 0 ? signed_index + arr.shape[0] : signed_index;
+        return wrapped_index * arr.stride;
+    }
+}
+
+template <typename T, typename Index>
+CUDA_CALLABLE inline T* largearray_address(T* base, const largearray_t<T>& arr, Index i)
+{
+    return reinterpret_cast<T*>(reinterpret_cast<char*>(base) + byte_offset(arr, i));
+}
+
+template <typename T, typename Index> CUDA_CALLABLE inline T& index(const largearray_t<T>& arr, Index i)
+{
+    T& result = *largearray_address(arr.data, arr, i);
+    FP_VERIFY_FWD(result)
+
+    return result;
+}
+
+template <typename T, typename Index> CUDA_CALLABLE inline T& index_grad(const largearray_t<T>& arr, Index i)
+{
+    T& result = *largearray_address(arr.grad, arr, i);
+    FP_VERIFY_FWD(result)
+
+    return result;
 }
 
 template <typename T> CUDA_CALLABLE inline T& index(const array_t<T>& arr, int i)
@@ -1107,9 +1139,35 @@ template <typename T> CUDA_CALLABLE inline int lower_bound(const array_t<T>& arr
     return lower_bound(arr, 0, arr.shape[0], value);
 }
 
-template <template <typename> class A, typename T> inline CUDA_CALLABLE T atomic_add(const A<T>& buf, int i, T value)
+// The 32-bit families take int indices, including Fabric whose native lookup takes size_t.
+template <template <typename> class A, typename T, typename Index>
+inline CUDA_CALLABLE T* address(const A<T>& buf, Index i)
 {
-    return atomic_add(&index(buf, i), value);
+    return &index(buf, int(i));  // cppcheck-suppress returnDanglingLifetime
+}
+template <template <typename> class A, typename T> inline CUDA_CALLABLE T* address(const A<T>& buf, int i, int j)
+{
+    return &index(buf, i, j);  // cppcheck-suppress returnDanglingLifetime
+}
+template <template <typename> class A, typename T> inline CUDA_CALLABLE T* address(const A<T>& buf, int i, int j, int k)
+{
+    return &index(buf, i, j, k);  // cppcheck-suppress returnDanglingLifetime
+}
+template <template <typename> class A, typename T>
+inline CUDA_CALLABLE T* address(const A<T>& buf, int i, int j, int k, int l)
+{
+    return &index(buf, i, j, k, l);  // cppcheck-suppress returnDanglingLifetime
+}
+
+template <typename T, typename Index> inline CUDA_CALLABLE T* address(const largearray_t<T>& buf, Index i)
+{
+    return &index(buf, i);  // cppcheck-suppress returnDanglingLifetime
+}
+
+template <template <typename> class A, typename T, typename Index>
+inline CUDA_CALLABLE T atomic_add(const A<T>& buf, Index i, T value)
+{
+    return atomic_add(address(buf, i), value);
 }
 template <template <typename> class A, typename T>
 inline CUDA_CALLABLE T atomic_add(const A<T>& buf, int i, int j, T value)
@@ -1127,9 +1185,10 @@ inline CUDA_CALLABLE T atomic_add(const A<T>& buf, int i, int j, int k, int l, T
     return atomic_add(&index(buf, i, j, k, l), value);
 }
 
-template <template <typename> class A, typename T> inline CUDA_CALLABLE T atomic_sub(const A<T>& buf, int i, T value)
+template <template <typename> class A, typename T, typename Index>
+inline CUDA_CALLABLE T atomic_sub(const A<T>& buf, Index i, T value)
 {
-    return atomic_add(&index(buf, i), -value);
+    return atomic_add(address(buf, i), -value);
 }
 template <template <typename> class A, typename T>
 inline CUDA_CALLABLE T atomic_sub(const A<T>& buf, int i, int j, T value)
@@ -1183,9 +1242,10 @@ inline CUDA_CALLABLE SlotType array_atomic_xor_slot(const Array& buf, SlotType v
     return atomic_xor(&access(index(buf, indices...)), value);
 }
 
-template <template <typename> class A, typename T> inline CUDA_CALLABLE T atomic_min(const A<T>& buf, int i, T value)
+template <template <typename> class A, typename T, typename Index>
+inline CUDA_CALLABLE T atomic_min(const A<T>& buf, Index i, T value)
 {
-    return atomic_min(&index(buf, i), value);
+    return atomic_min(address(buf, i), value);
 }
 template <template <typename> class A, typename T>
 inline CUDA_CALLABLE T atomic_min(const A<T>& buf, int i, int j, T value)
@@ -1203,9 +1263,10 @@ inline CUDA_CALLABLE T atomic_min(const A<T>& buf, int i, int j, int k, int l, T
     return atomic_min(&index(buf, i, j, k, l), value);
 }
 
-template <template <typename> class A, typename T> inline CUDA_CALLABLE T atomic_max(const A<T>& buf, int i, T value)
+template <template <typename> class A, typename T, typename Index>
+inline CUDA_CALLABLE T atomic_max(const A<T>& buf, Index i, T value)
 {
-    return atomic_max(&index(buf, i), value);
+    return atomic_max(address(buf, i), value);
 }
 template <template <typename> class A, typename T>
 inline CUDA_CALLABLE T atomic_max(const A<T>& buf, int i, int j, T value)
@@ -1223,10 +1284,10 @@ inline CUDA_CALLABLE T atomic_max(const A<T>& buf, int i, int j, int k, int l, T
     return atomic_max(&index(buf, i, j, k, l), value);
 }
 
-template <template <typename> class A, typename T>
-inline CUDA_CALLABLE T atomic_cas(const A<T>& buf, int i, T old_value, T new_value)
+template <template <typename> class A, typename T, typename Index>
+inline CUDA_CALLABLE T atomic_cas(const A<T>& buf, Index i, T old_value, T new_value)
 {
-    return atomic_cas(&index(buf, i), old_value, new_value);
+    return atomic_cas(address(buf, i), old_value, new_value);
 }
 template <template <typename> class A, typename T>
 inline CUDA_CALLABLE T atomic_cas(const A<T>& buf, int i, int j, T old_value, T new_value)
@@ -1244,9 +1305,10 @@ inline CUDA_CALLABLE T atomic_cas(const A<T>& buf, int i, int j, int k, int l, T
     return atomic_cas(&index(buf, i, j, k, l), old_value, new_value);
 }
 
-template <template <typename> class A, typename T> inline CUDA_CALLABLE T atomic_exch(const A<T>& buf, int i, T value)
+template <template <typename> class A, typename T, typename Index>
+inline CUDA_CALLABLE T atomic_exch(const A<T>& buf, Index i, T value)
 {
-    return atomic_exch(&index(buf, i), value);
+    return atomic_exch(address(buf, i), value);
 }
 template <template <typename> class A, typename T>
 inline CUDA_CALLABLE T atomic_exch(const A<T>& buf, int i, int j, T value)
@@ -1264,9 +1326,10 @@ inline CUDA_CALLABLE T atomic_exch(const A<T>& buf, int i, int j, int k, int l, 
     return atomic_exch(&index(buf, i, j, k, l), value);
 }
 
-template <template <typename> class A, typename T> inline CUDA_CALLABLE T atomic_and(const A<T>& buf, int i, T value)
+template <template <typename> class A, typename T, typename Index>
+inline CUDA_CALLABLE T atomic_and(const A<T>& buf, Index i, T value)
 {
-    return atomic_and(&index(buf, i), value);
+    return atomic_and(address(buf, i), value);
 }
 template <template <typename> class A, typename T>
 inline CUDA_CALLABLE T atomic_and(const A<T>& buf, int i, int j, T value)
@@ -1284,9 +1347,10 @@ inline CUDA_CALLABLE T atomic_and(const A<T>& buf, int i, int j, int k, int l, T
     return atomic_and(&index(buf, i, j, k, l), value);
 }
 
-template <template <typename> class A, typename T> inline CUDA_CALLABLE T atomic_or(const A<T>& buf, int i, T value)
+template <template <typename> class A, typename T, typename Index>
+inline CUDA_CALLABLE T atomic_or(const A<T>& buf, Index i, T value)
 {
-    return atomic_or(&index(buf, i), value);
+    return atomic_or(address(buf, i), value);
 }
 template <template <typename> class A, typename T>
 inline CUDA_CALLABLE T atomic_or(const A<T>& buf, int i, int j, T value)
@@ -1304,9 +1368,10 @@ inline CUDA_CALLABLE T atomic_or(const A<T>& buf, int i, int j, int k, int l, T 
     return atomic_or(&index(buf, i, j, k, l), value);
 }
 
-template <template <typename> class A, typename T> inline CUDA_CALLABLE T atomic_xor(const A<T>& buf, int i, T value)
+template <template <typename> class A, typename T, typename Index>
+inline CUDA_CALLABLE T atomic_xor(const A<T>& buf, Index i, T value)
 {
-    return atomic_xor(&index(buf, i), value);
+    return atomic_xor(address(buf, i), value);
 }
 template <template <typename> class A, typename T>
 inline CUDA_CALLABLE T atomic_xor(const A<T>& buf, int i, int j, T value)
@@ -1322,24 +1387,6 @@ template <template <typename> class A, typename T>
 inline CUDA_CALLABLE T atomic_xor(const A<T>& buf, int i, int j, int k, int l, T value)
 {
     return atomic_xor(&index(buf, i, j, k, l), value);
-}
-
-template <template <typename> class A, typename T> inline CUDA_CALLABLE T* address(const A<T>& buf, int i)
-{
-    return &index(buf, i);  // cppcheck-suppress returnDanglingLifetime
-}
-template <template <typename> class A, typename T> inline CUDA_CALLABLE T* address(const A<T>& buf, int i, int j)
-{
-    return &index(buf, i, j);  // cppcheck-suppress returnDanglingLifetime
-}
-template <template <typename> class A, typename T> inline CUDA_CALLABLE T* address(const A<T>& buf, int i, int j, int k)
-{
-    return &index(buf, i, j, k);  // cppcheck-suppress returnDanglingLifetime
-}
-template <template <typename> class A, typename T>
-inline CUDA_CALLABLE T* address(const A<T>& buf, int i, int j, int k, int l)
-{
-    return &index(buf, i, j, k, l);  // cppcheck-suppress returnDanglingLifetime
 }
 
 #if defined(__CUDA_ARCH__) && !defined(WP_NO_WIDE_ARRAY_ACCESS)
@@ -1463,13 +1510,22 @@ template <typename T, typename A> inline CUDA_CALLABLE T element_load(const T* a
     return *address;
 }
 
-template <template <typename> class A, typename T>
-inline CUDA_CALLABLE void array_store(const A<T>& buf, int i, T value)
+template <template <typename> class A, typename T, typename Index>
+inline CUDA_CALLABLE void array_store(const A<T>& buf, Index i, T value)
 {
     FP_VERIFY_FWD_1(value)
 
-    element_store(&index(buf, i), value, buf, 1);
+    element_store(address(buf, i), value, buf, 1);
 }
+
+template <typename T, typename Index>
+inline CUDA_CALLABLE void array_store(const largearray_t<T>& buf, Index i, T value)
+{
+    FP_VERIFY_FWD_1(value)
+
+    *largearray_address(buf.data, buf, i) = value;
+}
+
 template <template <typename> class A, typename T>
 inline CUDA_CALLABLE void array_store(const A<T>& buf, int i, int j, T value)
 {
@@ -1564,15 +1620,7 @@ CUDA_CALLABLE inline void adj_atomic_add(uint64* buf, uint64 value) { }
 CUDA_CALLABLE inline void adj_atomic_add(bool* buf, bool value) { }
 
 // only generate gradients for T types
-template <typename T>
-inline CUDA_CALLABLE void
-adj_address(const array_t<T>& buf, int i, const array_t<T>& adj_buf, int adj_i, const T& adj_output)
-{
-    if (adj_buf.data)
-        adj_atomic_add(&index(adj_buf, i), adj_output);
-    else if (buf.grad)
-        adj_atomic_add(&index_grad(buf, i), adj_output);
-}
+
 template <typename T>
 inline CUDA_CALLABLE void
 adj_address(const array_t<T>& buf, int i, int j, const array_t<T>& adj_buf, int adj_i, int adj_j, const T& adj_output)
@@ -1648,13 +1696,6 @@ accumulate_store_grad(const Array& buf, const Array& adj_buf, T& adj_value, Indi
     accumulate_store_grad_slot(buf, adj_buf, adj_value, [](T& element) -> T& { return element; }, indices...);
 }
 
-template <typename T>
-inline CUDA_CALLABLE void
-adj_array_store(const array_t<T>& buf, int i, T value, const array_t<T>& adj_buf, int adj_i, T& adj_value)
-{
-    accumulate_store_grad(buf, adj_buf, adj_value, i);
-    FP_VERIFY_ADJ_1(value, adj_value)
-}
 
 // Slot-level array-store adjoint for composite-component writes.
 // ``access`` maps an array element to the overwritten slot.
@@ -1769,18 +1810,7 @@ template <typename T> inline CUDA_CALLABLE void adj_load(const T* address, const
     // nop; generic load() operations are not differentiable
 }
 
-template <typename T>
-inline CUDA_CALLABLE void adj_atomic_add(
-    const array_t<T>& buf, int i, T value, const array_t<T>& adj_buf, int adj_i, T& adj_value, const T& adj_ret
-)
-{
-    if (adj_buf.data)
-        adj_value += index(adj_buf, i);
-    else if (buf.grad)
-        adj_value += index_grad(buf, i);
 
-    FP_VERIFY_ADJ_1(value, adj_value)
-}
 template <typename T>
 inline CUDA_CALLABLE void adj_atomic_add(
     const array_t<T>& buf,
@@ -1848,18 +1878,7 @@ inline CUDA_CALLABLE void adj_atomic_add(
     FP_VERIFY_ADJ_4(value, adj_value)
 }
 
-template <typename T>
-inline CUDA_CALLABLE void adj_atomic_sub(
-    const array_t<T>& buf, int i, T value, const array_t<T>& adj_buf, int adj_i, T& adj_value, const T& adj_ret
-)
-{
-    if (adj_buf.data)
-        adj_value -= index(adj_buf, i);
-    else if (buf.grad)
-        adj_value -= index_grad(buf, i);
 
-    FP_VERIFY_ADJ_1(value, adj_value)
-}
 template <typename T>
 inline CUDA_CALLABLE void adj_atomic_sub(
     const array_t<T>& buf,
@@ -1927,10 +1946,28 @@ inline CUDA_CALLABLE void adj_atomic_sub(
     FP_VERIFY_ADJ_4(value, adj_value)
 }
 
-// generic array types that do not support gradient computation (indexedarray, etc.)
-template <template <typename> class A1, template <typename> class A2, typename T>
-inline CUDA_CALLABLE void adj_address(const A1<T>& buf, int i, const A2<T>& adj_buf, int adj_i, const T& adj_output)
+// Only matching dense descriptors propagate gradients through address, store and additive atomics.
+template <typename Array, typename Adjoint> constexpr bool has_array_adjoint = false;
+template <typename T> constexpr bool has_array_adjoint<array_t<T>, array_t<T>> = true;
+template <typename T> constexpr bool has_array_adjoint<largearray_t<T>, largearray_t<T>> = true;
+
+template <template <typename> class A1, template <typename> class A2, typename T, typename Index>
+CUDA_CALLABLE inline T* array_grad_at(const A1<T>& buf, const A2<T>& adj_buf, Index i)
 {
+    if (adj_buf.data)
+        return address(adj_buf, i);
+    if (buf.grad)
+        return &index_grad(buf, i);
+    return nullptr;
+}
+
+template <template <typename> class A1, template <typename> class A2, typename T, typename Index>
+inline CUDA_CALLABLE void adj_address(const A1<T>& buf, Index i, const A2<T>& adj_buf, Index adj_i, const T& adj_output)
+{
+    if constexpr (has_array_adjoint<A1<T>, A2<T>>) {
+        if (T* grad = array_grad_at(buf, adj_buf, i))
+            adj_atomic_add(grad, adj_output);
+    }
 }
 template <template <typename> class A1, template <typename> class A2, typename T>
 inline CUDA_CALLABLE void
@@ -1960,10 +1997,14 @@ inline CUDA_CALLABLE void adj_address(
 {
 }
 
-template <template <typename> class A1, template <typename> class A2, typename T>
+template <template <typename> class A1, template <typename> class A2, typename T, typename Index>
 inline CUDA_CALLABLE void
-adj_array_store(const A1<T>& buf, int i, T value, const A2<T>& adj_buf, int adj_i, T& adj_value)
+adj_array_store(const A1<T>& buf, Index i, T value, const A2<T>& adj_buf, Index adj_i, T& adj_value)
 {
+    if constexpr (has_array_adjoint<A1<T>, A2<T>>) {
+        accumulate_store_grad(buf, adj_buf, adj_value, i);
+        FP_VERIFY_ADJ_1(value, adj_value)
+    }
 }
 template <template <typename> class A1, template <typename> class A2, typename T>
 inline CUDA_CALLABLE void
@@ -1994,10 +2035,15 @@ inline CUDA_CALLABLE void adj_array_store(
 {
 }
 
-template <template <typename> class A1, template <typename> class A2, typename T>
+template <template <typename> class A1, template <typename> class A2, typename T, typename Index>
 inline CUDA_CALLABLE void
-adj_atomic_add(const A1<T>& buf, int i, T value, const A2<T>& adj_buf, int adj_i, T& adj_value, const T& adj_ret)
+adj_atomic_add(const A1<T>& buf, Index i, T value, const A2<T>& adj_buf, Index adj_i, T& adj_value, const T& adj_ret)
 {
+    if constexpr (has_array_adjoint<A1<T>, A2<T>>) {
+        if (T* grad = array_grad_at(buf, adj_buf, i))
+            adj_value += *grad;
+        FP_VERIFY_ADJ_1(value, adj_value)
+    }
 }
 template <template <typename> class A1, template <typename> class A2, typename T>
 inline CUDA_CALLABLE void adj_atomic_add(
@@ -2040,10 +2086,15 @@ inline CUDA_CALLABLE void adj_atomic_add(
 {
 }
 
-template <template <typename> class A1, template <typename> class A2, typename T>
+template <template <typename> class A1, template <typename> class A2, typename T, typename Index>
 inline CUDA_CALLABLE void
-adj_atomic_sub(const A1<T>& buf, int i, T value, const A2<T>& adj_buf, int adj_i, T& adj_value, const T& adj_ret)
+adj_atomic_sub(const A1<T>& buf, Index i, T value, const A2<T>& adj_buf, Index adj_i, T& adj_value, const T& adj_ret)
 {
+    if constexpr (has_array_adjoint<A1<T>, A2<T>>) {
+        if (T* grad = array_grad_at(buf, adj_buf, i))
+            adj_value -= *grad;
+        FP_VERIFY_ADJ_1(value, adj_value)
+    }
 }
 template <template <typename> class A1, template <typename> class A2, typename T>
 inline CUDA_CALLABLE void adj_atomic_sub(
@@ -2087,14 +2138,12 @@ inline CUDA_CALLABLE void adj_atomic_sub(
 }
 
 // generic handler for scalar values
-template <template <typename> class A1, template <typename> class A2, typename T>
+template <template <typename> class A1, template <typename> class A2, typename T, typename Index>
 inline CUDA_CALLABLE void
-adj_atomic_min(const A1<T>& buf, int i, T value, const A2<T>& adj_buf, int adj_i, T& adj_value, const T& adj_ret)
+adj_atomic_min(const A1<T>& buf, Index i, T value, const A2<T>& adj_buf, Index adj_i, T& adj_value, const T& adj_ret)
 {
-    if (adj_buf.data)
-        adj_atomic_minmax(&index(buf, i), &index(adj_buf, i), value, adj_value);
-    else if (buf.grad)
-        adj_atomic_minmax(&index(buf, i), &index_grad(buf, i), value, adj_value);
+    if (T* grad = array_grad_at(buf, adj_buf, i))
+        adj_atomic_minmax(address(buf, i), grad, value, adj_value);
 
     FP_VERIFY_ADJ_1(value, adj_value)
 }
@@ -2157,14 +2206,12 @@ inline CUDA_CALLABLE void adj_atomic_min(
     FP_VERIFY_ADJ_4(value, adj_value)
 }
 
-template <template <typename> class A1, template <typename> class A2, typename T>
+template <template <typename> class A1, template <typename> class A2, typename T, typename Index>
 inline CUDA_CALLABLE void
-adj_atomic_max(const A1<T>& buf, int i, T value, const A2<T>& adj_buf, int adj_i, T& adj_value, const T& adj_ret)
+adj_atomic_max(const A1<T>& buf, Index i, T value, const A2<T>& adj_buf, Index adj_i, T& adj_value, const T& adj_ret)
 {
-    if (adj_buf.data)
-        adj_atomic_minmax(&index(buf, i), &index(adj_buf, i), value, adj_value);
-    else if (buf.grad)
-        adj_atomic_minmax(&index(buf, i), &index_grad(buf, i), value, adj_value);
+    if (T* grad = array_grad_at(buf, adj_buf, i))
+        adj_atomic_minmax(address(buf, i), grad, value, adj_value);
 
     FP_VERIFY_ADJ_1(value, adj_value)
 }
@@ -2227,23 +2274,21 @@ inline CUDA_CALLABLE void adj_atomic_max(
     FP_VERIFY_ADJ_4(value, adj_value)
 }
 
-template <template <typename> class A1, template <typename> class A2, typename T>
+template <template <typename> class A1, template <typename> class A2, typename T, typename Index>
 inline CUDA_CALLABLE void adj_atomic_cas(
     const A1<T>& buf,
-    int i,
+    Index i,
     T compare,
     T value,
     const A2<T>& adj_buf,
-    int adj_i,
+    Index adj_i,
     T& adj_compare,
     T& adj_value,
     const T& adj_ret
 )
 {
-    if (adj_buf.data)
-        adj_atomic_cas(&index(buf, i), compare, value, &index(adj_buf, i), adj_compare, adj_value, adj_ret);
-    else if (buf.grad)
-        adj_atomic_cas(&index(buf, i), compare, value, &index_grad(buf, i), adj_compare, adj_value, adj_ret);
+    if (T* grad = array_grad_at(buf, adj_buf, i))
+        adj_atomic_cas(address(buf, i), compare, value, grad, adj_compare, adj_value, adj_ret);
 
     FP_VERIFY_ADJ_1(value, adj_value)
 }
@@ -2329,14 +2374,12 @@ inline CUDA_CALLABLE void adj_atomic_cas(
     FP_VERIFY_ADJ_4(value, adj_value)
 }
 
-template <template <typename> class A1, template <typename> class A2, typename T>
+template <template <typename> class A1, template <typename> class A2, typename T, typename Index>
 inline CUDA_CALLABLE void
-adj_atomic_exch(const A1<T>& buf, int i, T value, const A2<T>& adj_buf, int adj_i, T& adj_value, const T& adj_ret)
+adj_atomic_exch(const A1<T>& buf, Index i, T value, const A2<T>& adj_buf, Index adj_i, T& adj_value, const T& adj_ret)
 {
-    if (adj_buf.data)
-        adj_atomic_exch(&index(buf, i), value, &index(adj_buf, i), adj_value, adj_ret);
-    else if (buf.grad)
-        adj_atomic_exch(&index(buf, i), value, &index_grad(buf, i), adj_value, adj_ret);
+    if (T* grad = array_grad_at(buf, adj_buf, i))
+        adj_atomic_exch(address(buf, i), value, grad, adj_value, adj_ret);
 
     FP_VERIFY_ADJ_1(value, adj_value)
 }
@@ -2403,9 +2446,9 @@ inline CUDA_CALLABLE void adj_atomic_exch(
 }
 
 // for bitwise operations we do not accumulate gradients
-template <template <typename> class A1, template <typename> class A2, typename T>
+template <template <typename> class A1, template <typename> class A2, typename T, typename Index>
 inline CUDA_CALLABLE void
-adj_atomic_and(const A1<T>& buf, int i, T value, const A2<T>& adj_buf, int adj_i, T& adj_value, const T& adj_ret)
+adj_atomic_and(const A1<T>& buf, Index i, T value, const A2<T>& adj_buf, Index adj_i, T& adj_value, const T& adj_ret)
 {
 }
 template <template <typename> class A1, template <typename> class A2, typename T>
@@ -2449,9 +2492,9 @@ inline CUDA_CALLABLE void adj_atomic_and(
 {
 }
 
-template <template <typename> class A1, template <typename> class A2, typename T>
+template <template <typename> class A1, template <typename> class A2, typename T, typename Index>
 inline CUDA_CALLABLE void
-adj_atomic_or(const A1<T>& buf, int i, T value, const A2<T>& adj_buf, int adj_i, T& adj_value, const T& adj_ret)
+adj_atomic_or(const A1<T>& buf, Index i, T value, const A2<T>& adj_buf, Index adj_i, T& adj_value, const T& adj_ret)
 {
 }
 template <template <typename> class A1, template <typename> class A2, typename T>
@@ -2495,9 +2538,9 @@ inline CUDA_CALLABLE void adj_atomic_or(
 {
 }
 
-template <template <typename> class A1, template <typename> class A2, typename T>
+template <template <typename> class A1, template <typename> class A2, typename T, typename Index>
 inline CUDA_CALLABLE void
-adj_atomic_xor(const A1<T>& buf, int i, T value, const A2<T>& adj_buf, int adj_i, T& adj_value, const T& adj_ret)
+adj_atomic_xor(const A1<T>& buf, Index i, T value, const A2<T>& adj_buf, Index adj_i, T& adj_value, const T& adj_ret)
 {
 }
 template <template <typename> class A1, template <typename> class A2, typename T>
@@ -2544,266 +2587,6 @@ inline CUDA_CALLABLE void adj_atomic_xor(
 
 template <template <typename> class A, typename T> CUDA_CALLABLE inline int len(const A<T>& a) { return a.shape[0]; }
 
-
-// ------------------------------------------------------------------------------------------
-// largearray_t: 1-D arrays with a 64-bit length (`wp.largearray[...]` kernel parameters).
-//
-// Preserve the index's signedness until offset calculation so unsigned values never
-// participate in signed negative-index wrapping.
-// ------------------------------------------------------------------------------------------
-
-CUDA_CALLABLE inline int64 extract(const shape64_t& s, int i) { return s[i]; }
-
-template <typename T> CUDA_CALLABLE inline int64 len(const largearray_t<T>& a) { return a.shape[0]; }
-
-template <typename T, typename Index> CUDA_CALLABLE inline int64 byte_offset(const largearray_t<T>& arr, Index i)
-{
-    constexpr bool is_unsigned = Index(-1) > Index(0);
-    if constexpr (is_unsigned) {
-        assert(uint64(i) < uint64(arr.shape[0]));
-        return int64(i) * arr.stride;
-    } else {
-        const int64 signed_index = i;
-        assert(signed_index >= -arr.shape[0] && signed_index < arr.shape[0]);
-        const int64 wrapped_index = signed_index < 0 ? signed_index + arr.shape[0] : signed_index;
-        return wrapped_index * arr.stride;
-    }
-}
-
-template <typename T, typename Index>
-CUDA_CALLABLE inline T* largearray_address(T* base, const largearray_t<T>& arr, Index i)
-{
-    return reinterpret_cast<T*>(reinterpret_cast<char*>(base) + byte_offset(arr, i));
-}
-
-template <typename T, typename Index> CUDA_CALLABLE inline T& index(const largearray_t<T>& arr, Index i)
-{
-    T& result = *largearray_address(arr.data, arr, i);
-    FP_VERIFY_FWD(result)
-
-    return result;
-}
-
-template <typename T, typename Index> CUDA_CALLABLE inline T& index_grad(const largearray_t<T>& arr, Index i)
-{
-    T& result = *largearray_address(arr.grad, arr, i);
-    FP_VERIFY_FWD(result)
-
-    return result;
-}
-
-template <typename T, typename Index> inline CUDA_CALLABLE T* address(const largearray_t<T>& buf, Index i)
-{
-    return &index(buf, i);  // cppcheck-suppress returnDanglingLifetime
-}
-
-// Loads from a largearray_t use scalar accesses; the wide-access path is not specialized for it.
-template <typename T> CUDA_CALLABLE inline bool element_is_wide_aligned(const T*, const largearray_t<T>&, int)
-{
-    return false;
-}
-
-template <typename T, typename Index>
-inline CUDA_CALLABLE void array_store(const largearray_t<T>& buf, Index i, T value)
-{
-    FP_VERIFY_FWD(value)
-
-    *largearray_address(buf.data, buf, i) = value;
-}
-
-template <typename T, typename Index> inline CUDA_CALLABLE T atomic_add(const largearray_t<T>& buf, Index i, T value)
-{
-    return atomic_add(&index(buf, i), value);
-}
-
-template <typename T, typename Index> inline CUDA_CALLABLE T atomic_sub(const largearray_t<T>& buf, Index i, T value)
-{
-    return atomic_add(&index(buf, i), -value);
-}
-
-template <typename T, typename Index> inline CUDA_CALLABLE T atomic_min(const largearray_t<T>& buf, Index i, T value)
-{
-    return atomic_min(&index(buf, i), value);
-}
-
-template <typename T, typename Index> inline CUDA_CALLABLE T atomic_max(const largearray_t<T>& buf, Index i, T value)
-{
-    return atomic_max(&index(buf, i), value);
-}
-
-template <typename T, typename Index>
-inline CUDA_CALLABLE T atomic_cas(const largearray_t<T>& buf, Index i, T old_value, T new_value)
-{
-    return atomic_cas(&index(buf, i), old_value, new_value);
-}
-
-template <typename T, typename Index> inline CUDA_CALLABLE T atomic_exch(const largearray_t<T>& buf, Index i, T value)
-{
-    return atomic_exch(&index(buf, i), value);
-}
-
-template <typename T, typename Index> inline CUDA_CALLABLE T atomic_and(const largearray_t<T>& buf, Index i, T value)
-{
-    return atomic_and(&index(buf, i), value);
-}
-
-template <typename T, typename Index> inline CUDA_CALLABLE T atomic_or(const largearray_t<T>& buf, Index i, T value)
-{
-    return atomic_or(&index(buf, i), value);
-}
-
-template <typename T, typename Index> inline CUDA_CALLABLE T atomic_xor(const largearray_t<T>& buf, Index i, T value)
-{
-    return atomic_xor(&index(buf, i), value);
-}
-
-// Gradient element for index i, as the array_t adjoints choose it: the explicit adjoint
-// array when one was passed, otherwise buf.grad, otherwise none.
-template <typename T, typename Index>
-CUDA_CALLABLE inline T* largearray_adj_element(const largearray_t<T>& buf, const largearray_t<T>& adj_buf, Index i)
-{
-    if (adj_buf.data)
-        return &index(adj_buf, i);
-    if (buf.grad)
-        return &index_grad(buf, i);
-    return nullptr;
-}
-
-template <typename T, typename Index>
-inline CUDA_CALLABLE void
-adj_address(const largearray_t<T>& buf, Index i, const largearray_t<T>& adj_buf, Index adj_i, const T& adj_output)
-{
-    if (T* g = largearray_adj_element(buf, adj_buf, i))
-        adj_atomic_add(g, adj_output);
-}
-
-template <typename T, typename Index>
-inline CUDA_CALLABLE void
-adj_array_store(const largearray_t<T>& buf, Index i, T value, const largearray_t<T>& adj_buf, Index adj_i, T& adj_value)
-{
-    accumulate_store_grad(buf, adj_buf, adj_value, i);
-    FP_VERIFY_ADJ(value, adj_value)
-}
-
-template <typename T, typename Index>
-inline CUDA_CALLABLE void adj_atomic_add(
-    const largearray_t<T>& buf,
-    Index i,
-    T value,
-    const largearray_t<T>& adj_buf,
-    Index adj_i,
-    T& adj_value,
-    const T& adj_ret
-)
-{
-    if (T* g = largearray_adj_element(buf, adj_buf, i))
-        adj_value += *g;
-
-    FP_VERIFY_ADJ(value, adj_value)
-}
-
-template <typename T, typename Index>
-inline CUDA_CALLABLE void adj_atomic_sub(
-    const largearray_t<T>& buf,
-    Index i,
-    T value,
-    const largearray_t<T>& adj_buf,
-    Index adj_i,
-    T& adj_value,
-    const T& adj_ret
-)
-{
-    if (T* g = largearray_adj_element(buf, adj_buf, i))
-        adj_value -= *g;
-
-    FP_VERIFY_ADJ(value, adj_value)
-}
-
-template <typename T, typename Index>
-inline CUDA_CALLABLE void adj_atomic_min(
-    const largearray_t<T>& buf,
-    Index i,
-    T value,
-    const largearray_t<T>& adj_buf,
-    Index adj_i,
-    T& adj_value,
-    const T& adj_ret
-)
-{
-    if (T* g = largearray_adj_element(buf, adj_buf, i))
-        adj_atomic_minmax(&index(buf, i), g, value, adj_value);
-
-    FP_VERIFY_ADJ(value, adj_value)
-}
-
-template <typename T, typename Index>
-inline CUDA_CALLABLE void adj_atomic_max(
-    const largearray_t<T>& buf,
-    Index i,
-    T value,
-    const largearray_t<T>& adj_buf,
-    Index adj_i,
-    T& adj_value,
-    const T& adj_ret
-)
-{
-    if (T* g = largearray_adj_element(buf, adj_buf, i))
-        adj_atomic_minmax(&index(buf, i), g, value, adj_value);
-
-    FP_VERIFY_ADJ(value, adj_value)
-}
-
-template <typename T, typename Index>
-inline CUDA_CALLABLE void adj_atomic_cas(
-    const largearray_t<T>& buf,
-    Index i,
-    T compare,
-    T value,
-    const largearray_t<T>& adj_buf,
-    Index adj_i,
-    T& adj_compare,
-    T& adj_value,
-    const T& adj_ret
-)
-{
-    if (T* g = largearray_adj_element(buf, adj_buf, i))
-        adj_atomic_cas(&index(buf, i), compare, value, g, adj_compare, adj_value, adj_ret);
-
-    FP_VERIFY_ADJ(value, adj_value)
-}
-
-template <typename T, typename Index>
-inline CUDA_CALLABLE void adj_atomic_exch(
-    const largearray_t<T>& buf,
-    Index i,
-    T value,
-    const largearray_t<T>& adj_buf,
-    Index adj_i,
-    T& adj_value,
-    const T& adj_ret
-)
-{
-    if (T* g = largearray_adj_element(buf, adj_buf, i))
-        adj_atomic_exch(&index(buf, i), value, g, adj_value, adj_ret);
-
-    FP_VERIFY_ADJ(value, adj_value)
-}
-
-// Bitwise atomics do not accumulate gradients.
-template <typename T, typename Index>
-inline CUDA_CALLABLE void adj_atomic_and(const largearray_t<T>&, Index, T, const largearray_t<T>&, Index, T&, const T&)
-{
-}
-
-template <typename T, typename Index>
-inline CUDA_CALLABLE void adj_atomic_or(const largearray_t<T>&, Index, T, const largearray_t<T>&, Index, T&, const T&)
-{
-}
-
-template <typename T, typename Index>
-inline CUDA_CALLABLE void adj_atomic_xor(const largearray_t<T>&, Index, T, const largearray_t<T>&, Index, T&, const T&)
-{
-}
 
 }  // namespace wp
 
