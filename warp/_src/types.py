@@ -8189,7 +8189,20 @@ class Volume:
                 ("voxelCount", ctypes.c_uint64),
             )
 
+        class GridBlindMetaData(ctypes.Structure):
+            _fields_ = (
+                ("dataOffset", ctypes.c_int64),
+                ("valueCount", ctypes.c_uint64),
+                ("valueSize", ctypes.c_uint32),
+                ("semantic", ctypes.c_uint32),
+                ("dataClass", ctypes.c_uint32),
+                ("dataType", ctypes.c_uint32),
+                ("name", ctypes.c_char * 256),
+            )
+
         NVDB_MAGIC = 0x304244566F6E614E
+        GRID_FLAG_HAS_LONG_GRID_NAME = 1 << 0
+        BLIND_DATA_CLASS_GRID_NAME = 3
 
         try:
             codec_int = codec_dict[codec]
@@ -8231,6 +8244,17 @@ class Volume:
             index_bbox = index_bbox_struct.unpack_from(current_grid_data, root_offset)
 
             grid_name = grid_data.gridName
+            if grid_data.flags & GRID_FLAG_HAS_LONG_GRID_NAME:
+                # NanoVDB truncates names that do not fit in GridData and stores the full name in blind data.
+                for j in range(grid_data.blindMetadataCount):
+                    blind_offset = grid_data.blindMetadataOffset + j * ctypes.sizeof(GridBlindMetaData)
+                    blind_metadata = GridBlindMetaData.from_buffer(current_grid_data, blind_offset)
+                    if blind_metadata.dataClass == BLIND_DATA_CLASS_GRID_NAME:
+                        name_begin = blind_offset + blind_metadata.dataOffset
+                        name_end = name_begin + blind_metadata.valueCount * blind_metadata.valueSize
+                        grid_name = current_grid_data[name_begin:name_end].tobytes().split(b"\0", 1)[0]
+                        break
+
             name_key = 0
             # Match NanoVDB's unsigned 64-bit stringHash for file metadata lookups.
             for byte in grid_name:
