@@ -5632,7 +5632,11 @@ class GridMetaData
     TreeData  mTreeData; // 64B
     CoordBBox mIndexBBox; // 24B. AABB of active values in index space.
     uint32_t  mRootTableSize; // 4B
-    [[maybe_unused]] uint32_t mPadding{0}; // 4B
+    // Warp omits this attribute on GCC because GCC 11 warns that it is ignored.
+#if !defined(__GNUC__) || defined(__clang__)
+    [[maybe_unused]]
+#endif
+    uint32_t  mPadding{0}; // 4B
 
 public:
     template<typename T>
