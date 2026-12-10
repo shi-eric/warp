@@ -8250,9 +8250,13 @@ class Volume:
                     blind_offset = grid_data.blindMetadataOffset + j * ctypes.sizeof(GridBlindMetaData)
                     blind_metadata = GridBlindMetaData.from_buffer(current_grid_data, blind_offset)
                     if blind_metadata.dataClass == BLIND_DATA_CLASS_GRID_NAME:
-                        name_begin = blind_offset + blind_metadata.dataOffset
-                        name_end = name_begin + blind_metadata.valueCount * blind_metadata.valueSize
-                        grid_name = current_grid_data[name_begin:name_end].tobytes().split(b"\0", 1)[0]
+                        # Read up to the terminator as NanoVDB does. Grids from older versions such as NanoVDB 32.4
+                        # store a count of 1 and no value size in this entry, so it does not give the name length.
+                        name_data = current_grid_data[blind_offset + blind_metadata.dataOffset :].tobytes()
+                        name_size = name_data.find(b"\0")
+                        if name_size < 0:
+                            raise RuntimeError("Invalid NanoVDB grid name")
+                        grid_name = name_data[:name_size]
                         break
 
             name_key = 0

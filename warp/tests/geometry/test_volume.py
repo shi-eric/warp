@@ -1520,46 +1520,58 @@ def test_volume_write(test, device):
             os.remove(file_path)
 
 
-def test_volume_write_long_name(test, device):
-    """Write the full name of a grid whose name does not fit in the grid header."""
-    long_name = b"long-grid-name-" * 20
+def _make_long_name_volume(device, long_name, name_data, value_count, value_size):
+    """Store ``long_name`` the way NanoVDB does: a truncated header name plus a GridName blind-data entry."""
     grid = bytearray(_get_volume("float", device).array().numpy().tobytes())
     blind_metadata_offset = len(grid)
-
-    # Store the name the way NanoVDB does: a truncated header name plus a GridName blind-data entry.
     blind_metadata = bytearray(288)  # sizeof(GridBlindMetaData)
     # Data offset, value count, value size, semantic, GridName class, and Unknown type.
-    struct.pack_into("<qQIIII", blind_metadata, 0, len(blind_metadata), len(long_name) + 1, 1, 0, 3, 0)
-    name_data = long_name + b"\0"
+    struct.pack_into("<qQIIII", blind_metadata, 0, len(blind_metadata), value_count, value_size, 0, 3, 0)
     grid += blind_metadata + name_data + bytes(-len(name_data) % 32)
     flags = struct.unpack_from("<I", grid, 20)[0]
     struct.pack_into("<I", grid, 20, flags | 1)  # HasLongGridName
     struct.pack_into("<Q", grid, 32, len(grid))  # grid size
     struct.pack_into("<256s", grid, 40, long_name[:255])  # header name
     struct.pack_into("<qI", grid, 640, blind_metadata_offset, 1)  # blind metadata offset and count
-    volume = wp.Volume(wp.array(np.frombuffer(grid, dtype=np.uint8), dtype=wp.uint8, device=device))
+    return wp.Volume(wp.array(np.frombuffer(grid, dtype=np.uint8), dtype=wp.uint8, device=device))
+
+
+def test_volume_write_long_name(test, device):
+    """Write the full name of a grid whose name does not fit in the grid header."""
+    long_name = b"long-grid-name-" * 20
 
     # NanoVDB's stringHash
     name_key = 0
     for byte in long_name:
         name_key = (name_key * 67 + byte + (name_key >> 56)) & ((1 << 64) - 1)
 
-    fd, file_path = tempfile.mkstemp(suffix=".nvdb")
-    os.close(fd)
-    try:
-        volume.save_to_nvdb(file_path)
-        with open(file_path, "rb") as f:
-            file_data = f.read()
-    finally:
-        os.remove(file_path)
+    # The current entry gives the name's byte count and value size. NanoVDB 32.4 stored a count of 1 and flags of 0.
+    for value_count, value_size in ((len(long_name) + 1, 1), (1, 0)):
+        with test.subTest(value_count=value_count, value_size=value_size):
+            volume = _make_long_name_volume(device, long_name, long_name + b"\0", value_count, value_size)
+            fd, file_path = tempfile.mkstemp(suffix=".nvdb")
+            os.close(fd)
+            try:
+                volume.save_to_nvdb(file_path)
+                with open(file_path, "rb") as f:
+                    file_data = f.read()
+            finally:
+                os.remove(file_path)
 
-    metadata_offset = 16  # sizeof(FileHeader)
-    test.assertEqual(struct.unpack_from("<Q", file_data, metadata_offset + 16)[0], name_key)
-    name_size = struct.unpack_from("<I", file_data, metadata_offset + 136)[0]
-    name_offset = metadata_offset + 176  # sizeof(FileMetaData)
-    test.assertEqual(file_data[name_offset : name_offset + name_size], long_name + b"\0")
-    volume_2 = wp.Volume.load_from_nvdb(file_data, device)
-    np.testing.assert_array_equal(volume_2.array().numpy(), np.frombuffer(grid, dtype=np.uint8))
+            metadata_offset = 16  # sizeof(FileHeader)
+            test.assertEqual(struct.unpack_from("<Q", file_data, metadata_offset + 16)[0], name_key)
+            name_size = struct.unpack_from("<I", file_data, metadata_offset + 136)[0]
+            name_offset = metadata_offset + 176  # sizeof(FileMetaData)
+            test.assertEqual(file_data[name_offset : name_offset + name_size], long_name + b"\0")
+            volume_2 = wp.Volume.load_from_nvdb(file_data, device)
+            np.testing.assert_array_equal(volume_2.array().numpy(), volume.array().numpy())
+
+    with test.subTest("unterminated name"):
+        # Fill the name entry to the end of the grid so no terminator follows it.
+        name_data = long_name + b"-" * (-len(long_name) % 32)
+        volume = _make_long_name_volume(device, long_name, name_data, len(name_data), 1)
+        with tempfile.TemporaryDirectory() as temp_dir, test.assertRaises(RuntimeError):
+            volume.save_to_nvdb(os.path.join(temp_dir, "unterminated.nvdb"))
 
 
 class TestVolume(unittest.TestCase):
