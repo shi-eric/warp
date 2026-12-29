@@ -622,89 +622,6 @@ def test_tile_mesh_query_aabb_dense(test, device):
             np.testing.assert_array_equal(checksums.numpy(), expected_checksums.numpy(), err_msg=msg)
 
 
-# Compatibility tests for the deprecated mesh_query_aabb_tiled() aliases.
-@wp.kernel
-def mesh_query_aabb_tiled_kernel(
-    mesh_id: wp.uint64,
-    lower: wp.vec3,
-    upper: wp.vec3,
-    faces_intersected: wp.array[int],
-):
-    query = wp.mesh_query_aabb_tiled(mesh_id, lower, upper)
-
-    while wp.tile_query_valid(query):
-        result_tile = wp.mesh_query_aabb_next_tiled(query)
-        result_idx = wp.untile(result_tile)
-
-        # Mark faces as intersected using atomic add (skip -1 which means no result)
-        if result_idx >= 0:
-            wp.atomic_add(faces_intersected, result_idx, 1)
-
-
-def test_mesh_query_aabb_tiled(test, device):
-    """Test the deprecated mesh_query_aabb_tiled() alias."""
-    # Create a simple mesh (two triangles forming a quad)
-    points = np.array(
-        [
-            [0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            [1.0, 1.0, 0.0],
-            [0.0, 1.0, 0.0],
-        ],
-        dtype=np.float32,
-    )
-
-    indices = np.array(
-        [
-            0,
-            1,
-            2,  # First triangle
-            0,
-            2,
-            3,  # Second triangle
-        ],
-        dtype=np.int32,
-    )
-
-    mesh = wp.Mesh(
-        points=wp.array(points, dtype=wp.vec3, device=device), indices=wp.array(indices, dtype=int, device=device)
-    )
-
-    query_lower = wp.vec3(0.2, 0.2, -0.5)
-    query_upper = wp.vec3(0.8, 0.8, 0.5)
-
-    # Test with single-threaded version (ground truth)
-    faces_intersected_single = wp.zeros(shape=(2), dtype=int, device=device)
-    wp.launch(
-        kernel=mesh_query_aabb_kernel,
-        dim=1,
-        inputs=[mesh.id, query_lower, query_upper, faces_intersected_single],
-        device=device,
-    )
-
-    # Test with new tiled API
-    block_dim = 64
-    faces_intersected_tiled = wp.zeros(shape=(2), dtype=int, device=device)
-    wp.launch_tiled(
-        kernel=mesh_query_aabb_tiled_kernel,
-        dim=1,
-        inputs=[mesh.id, query_lower, query_upper, faces_intersected_tiled],
-        device=device,
-        block_dim=block_dim,
-    )
-
-    # Compare results
-    single_result = faces_intersected_single.numpy()
-    tiled_result = faces_intersected_tiled.numpy()
-
-    for i in range(2):
-        test.assertEqual(
-            single_result[i],
-            tiled_result[i],
-            f"Mismatch at face {i}: single={single_result[i]}, tiled={tiled_result[i]}",
-        )
-
-
 @wp.kernel
 def tile_mesh_query_aabb_valid_kernel(
     mesh_id: wp.uint64,
@@ -1084,12 +1001,6 @@ add_function_test(
     test_tile_mesh_query_aabb_dense,
     devices=get_cuda_test_devices(),
 )
-add_function_test(
-    TestMeshQueryAABBMethods,
-    "test_mesh_query_aabb_tiled",
-    test_mesh_query_aabb_tiled,
-    devices=devices,
-)
 add_function_test(TestMeshQueryAABBMethods, "test_mesh_query_sphere", test_mesh_query_sphere, devices=devices)
 add_function_test(
     TestMeshQueryAABBMethods,
@@ -1111,7 +1022,6 @@ add_function_test(TestMeshQueryAABBMethods, "test_mesh_get_bvh", test_mesh_get_b
 for name, func in (
     ("test_tile_mesh_query_aabb", test_tile_mesh_query_aabb),
     ("test_tile_mesh_query_aabb_large", test_tile_mesh_query_aabb_large),
-    ("test_mesh_query_aabb_tiled", test_mesh_query_aabb_tiled),
 ):
     add_function_test(
         TestMeshQueryAABBMethods,

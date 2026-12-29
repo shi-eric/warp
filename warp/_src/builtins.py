@@ -9906,85 +9906,7 @@ add_builtin(
 )
 
 
-def _deprecated_tiled_alias_value_func(deprecated: str, replacement: str, value_func):
-    """Return a value function that warns when a deprecated ``*_tiled`` alias is compiled.
-
-    The warning is emitted from the value function rather than a dispatch function so that the
-    aliases remain usable as :class:`warp.Function` callable parameters, which
-    ``is_regular_builtin_callable_target()`` rejects for any built-in carrying a dispatch function.
-    """
-
-    def wrapper(arg_types, arg_values):
-        # ``arg_types`` is None when the return type is queried outside of code generation, such as
-        # during stub generation, so only warn for a real call site.
-        if arg_types is not None:
-            log_warning(
-                f"wp.{deprecated}() is deprecated in Warp 1.18 and is targeted for removal in Warp 1.22. "
-                f"Use wp.{replacement}() instead.",
-                category=DeprecationWarning,
-            )
-        return value_func(arg_types, arg_values)
-
-    return wrapper
-
-
-# Deprecated aliases for the canonical tile_* query built-ins
-add_builtin(
-    "bvh_query_aabb_tiled",
-    input_types={"id": uint64, "low": vec3, "high": vec3},
-    value_func=_deprecated_tiled_alias_value_func(
-        "bvh_query_aabb_tiled", "tile_bvh_query_aabb", lambda arg_types, arg_values: BvhQueryTiled
-    ),
-    group="Geometry",
-    doc="""Construct an axis-aligned bounding box query against a :class:`warp.Bvh` for thread-block parallel traversal.
-
-    Alias for :func:`~warp.tile_bvh_query_aabb`; see that function for usage details and
-    an example.
-
-    Args:
-        id: The BVH identifier (must be the same for all threads in the block)
-        low: The lower bound of the query box, in BVH space (must be the same for all threads in the block)
-        high: The upper bound of the query box, in BVH space (must be the same for all threads in the block)
-
-    Returns:
-        A :class:`warp.BvhQueryTiled`.
-
-    .. deprecated:: 1.18
-        Use :func:`~warp.tile_bvh_query_aabb` instead.""",
-    native_func="tile_bvh_query_aabb",
-    export=False,
-    is_differentiable=False,
-)
-
-add_builtin(
-    "bvh_query_ray_tiled",
-    input_types={"id": uint64, "start": vec3, "dir": vec3},
-    value_func=_deprecated_tiled_alias_value_func(
-        "bvh_query_ray_tiled", "tile_bvh_query_ray", lambda arg_types, arg_values: BvhQueryTiled
-    ),
-    group="Geometry",
-    doc="""Construct a ray query against a :class:`warp.Bvh` for thread-block parallel traversal.
-
-    Alias for :func:`~warp.tile_bvh_query_ray`; see that function for usage details and
-    an example.
-
-    Args:
-        id: The BVH identifier (must be the same for all threads in the block)
-        start: The ray origin, in BVH space (must be the same for all threads in the block)
-        dir: A nonzero ray direction in BVH space (must be the same for all threads in the block)
-
-    Returns:
-        A :class:`warp.BvhQueryTiled`.
-
-    .. deprecated:: 1.18
-        Use :func:`~warp.tile_bvh_query_ray` instead.""",
-    native_func="tile_bvh_query_ray",
-    export=False,
-    is_differentiable=False,
-)
-
-
-def bvh_query_next_tiled_value_func(arg_types, arg_values):
+def tile_bvh_query_next_value_func(arg_types, arg_values):
     if arg_types is None:
         return tile(dtype=int, shape=tuple[int])
 
@@ -9993,7 +9915,7 @@ def bvh_query_next_tiled_value_func(arg_types, arg_values):
     return tile(dtype=int, shape=(block_dim,), storage="register")
 
 
-def bvh_query_next_tiled_dispatch_func(input_types: Mapping[str, type], return_type: Any, args: Mapping[str, Var]):
+def tile_bvh_query_next_dispatch_func(input_types: Mapping[str, type], return_type: Any, args: Mapping[str, Var]):
     # This function needs to:
     # 1. Create a temporary per-thread int variable
     # 2. Call bvh_query_next_thread_block with query and the temp variable
@@ -10003,33 +9925,6 @@ def bvh_query_next_tiled_dispatch_func(input_types: Mapping[str, type], return_t
     return ((query,), ())
 
 
-add_builtin(
-    "bvh_query_next_tiled",
-    input_types={"query": BvhQueryTiled},
-    value_func=_deprecated_tiled_alias_value_func(
-        "bvh_query_next_tiled", "tile_bvh_query_next", bvh_query_next_tiled_value_func
-    ),
-    dispatch_func=bvh_query_next_tiled_dispatch_func,
-    group="Geometry",
-    doc="""Advance a thread-block parallel BVH query and return the next batch of results as a tile.
-
-    Alias for :func:`~warp.tile_bvh_query_next`; see that function for usage details and
-    an example.
-
-    Args:
-        query: A thread-block BVH query.
-
-    Returns:
-        A register tile with one result index per thread. Test each index for ``>= 0``.
-
-    .. deprecated:: 1.18
-        Use :func:`~warp.tile_bvh_query_next` instead.""",
-    native_func="tile_bvh_query_next",
-    export=False,
-    is_differentiable=False,
-)
-
-# Canonical tile query built-ins
 add_builtin(
     "tile_bvh_query_aabb",
     input_types={"id": uint64, "low": vec3, "high": vec3},
@@ -10140,8 +10035,8 @@ add_builtin(
 add_builtin(
     "tile_bvh_query_next",
     input_types={"query": BvhQueryTiled},
-    value_func=bvh_query_next_tiled_value_func,
-    dispatch_func=bvh_query_next_tiled_dispatch_func,
+    value_func=tile_bvh_query_next_value_func,
+    dispatch_func=tile_bvh_query_next_dispatch_func,
     group="Tile Primitives",
     doc="""Advance a thread-block parallel BVH query and return the next batch of results as a tile.
 
@@ -11730,36 +11625,8 @@ add_builtin(
     is_differentiable=False,
 )
 
-# Deprecated aliases for the canonical tile_* query built-ins
-add_builtin(
-    "mesh_query_aabb_tiled",
-    input_types={"id": uint64, "low": vec3, "high": vec3},
-    value_func=_deprecated_tiled_alias_value_func(
-        "mesh_query_aabb_tiled", "tile_mesh_query_aabb", lambda arg_types, arg_values: MeshQueryAABBTiled
-    ),
-    group="Geometry",
-    doc="""Construct an axis-aligned bounding box query against a :class:`warp.Mesh` for thread-block parallel traversal.
 
-    Alias for :func:`~warp.tile_mesh_query_aabb`; see that function for usage details and
-    an example.
-
-    Args:
-        id: The mesh identifier (must be the same for all threads in the block)
-        low: The lower bound of the query box, in the mesh's local space (must be the same for all threads in the block)
-        high: The upper bound of the query box, in the mesh's local space (must be the same for all threads in the block)
-
-    Returns:
-        A :class:`warp.MeshQueryAABBTiled`.
-
-    .. deprecated:: 1.18
-        Use :func:`~warp.tile_mesh_query_aabb` instead.""",
-    native_func="tile_mesh_query_aabb",
-    export=False,
-    is_differentiable=False,
-)
-
-
-def mesh_query_aabb_next_tiled_value_func(arg_types, arg_values):
+def tile_mesh_query_aabb_next_value_func(arg_types, arg_values):
     if arg_types is None:
         return tile(dtype=int, shape=tuple[int])
 
@@ -11768,9 +11635,7 @@ def mesh_query_aabb_next_tiled_value_func(arg_types, arg_values):
     return tile(dtype=int, shape=(block_dim,), storage="register")
 
 
-def mesh_query_aabb_next_tiled_dispatch_func(
-    input_types: Mapping[str, type], return_type: Any, args: Mapping[str, Var]
-):
+def tile_mesh_query_aabb_next_dispatch_func(input_types: Mapping[str, type], return_type: Any, args: Mapping[str, Var]):
     # This function needs to:
     # 1. Create a temporary per-thread int variable
     # 2. Call mesh_query_aabb_next_thread_block with query and the temp variable
@@ -11780,33 +11645,6 @@ def mesh_query_aabb_next_tiled_dispatch_func(
     return ((query,), ())
 
 
-add_builtin(
-    "mesh_query_aabb_next_tiled",
-    input_types={"query": MeshQueryAABBTiled},
-    value_func=_deprecated_tiled_alias_value_func(
-        "mesh_query_aabb_next_tiled", "tile_mesh_query_aabb_next", mesh_query_aabb_next_tiled_value_func
-    ),
-    dispatch_func=mesh_query_aabb_next_tiled_dispatch_func,
-    group="Geometry",
-    doc="""Advance a thread-block parallel mesh AABB query and return the next batch of results as a tile.
-
-    Alias for :func:`~warp.tile_mesh_query_aabb_next`; see that function for usage details
-    and an example.
-
-    Args:
-        query: A thread-block mesh AABB query.
-
-    Returns:
-        A register tile with one face index per thread. Test each index for ``>= 0``.
-
-    .. deprecated:: 1.18
-        Use :func:`~warp.tile_mesh_query_aabb_next` instead.""",
-    native_func="tile_mesh_query_aabb_next",
-    export=False,
-    is_differentiable=False,
-)
-
-# Canonical tile query built-ins
 add_builtin(
     "tile_mesh_query_aabb",
     input_types={"id": uint64, "low": vec3, "high": vec3},
@@ -11867,8 +11705,8 @@ add_builtin(
 add_builtin(
     "tile_mesh_query_aabb_next",
     input_types={"query": MeshQueryAABBTiled},
-    value_func=mesh_query_aabb_next_tiled_value_func,
-    dispatch_func=mesh_query_aabb_next_tiled_dispatch_func,
+    value_func=tile_mesh_query_aabb_next_value_func,
+    dispatch_func=tile_mesh_query_aabb_next_dispatch_func,
     group="Tile Primitives",
     doc="""Advance a thread-block parallel mesh AABB query and return the next batch of results as a tile.
 

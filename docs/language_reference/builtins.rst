@@ -259,12 +259,9 @@ Geometry
 
    bvh_get_group_root
    bvh_query_aabb
-   bvh_query_aabb_tiled
    bvh_query_capsule
    bvh_query_next
-   bvh_query_next_tiled
    bvh_query_ray
-   bvh_query_ray_tiled
    bvh_query_sphere
    closest_point_edge_edge
    hash_grid_point_id
@@ -282,8 +279,6 @@ Geometry
    mesh_get_velocity
    mesh_query_aabb
    mesh_query_aabb_next
-   mesh_query_aabb_next_tiled
-   mesh_query_aabb_tiled
    mesh_query_furthest_point_no_sign
    mesh_query_next
    mesh_query_point

@@ -7036,58 +7036,6 @@ def bvh_query_next(query: BvhQuery, index: int32 | int, max_dist: float32 | floa
             [[0.5, 0.5, 0.5], [2.5, 0.5, 0.5], [0.0, 0.0, 0.0]]"""
     ...
 
-def bvh_query_aabb_tiled(id: uint64, low: vec3f, high: vec3f) -> BvhQueryTiled:
-    """Construct an axis-aligned bounding box query against a :class:`warp.Bvh` for thread-block parallel traversal.
-
-    Alias for :func:`~warp.tile_bvh_query_aabb`; see that function for usage details and
-    an example.
-
-    Args:
-        id: The BVH identifier (must be the same for all threads in the block)
-        low: The lower bound of the query box, in BVH space (must be the same for all threads in the block)
-        high: The upper bound of the query box, in BVH space (must be the same for all threads in the block)
-
-    Returns:
-        A :class:`warp.BvhQueryTiled`.
-
-    .. deprecated:: 1.18
-        Use :func:`~warp.tile_bvh_query_aabb` instead."""
-    ...
-
-def bvh_query_ray_tiled(id: uint64, start: vec3f, dir: vec3f) -> BvhQueryTiled:
-    """Construct a ray query against a :class:`warp.Bvh` for thread-block parallel traversal.
-
-    Alias for :func:`~warp.tile_bvh_query_ray`; see that function for usage details and
-    an example.
-
-    Args:
-        id: The BVH identifier (must be the same for all threads in the block)
-        start: The ray origin, in BVH space (must be the same for all threads in the block)
-        dir: A nonzero ray direction in BVH space (must be the same for all threads in the block)
-
-    Returns:
-        A :class:`warp.BvhQueryTiled`.
-
-    .. deprecated:: 1.18
-        Use :func:`~warp.tile_bvh_query_ray` instead."""
-    ...
-
-def bvh_query_next_tiled(query: BvhQueryTiled) -> Tile[int32, tuple[int]]:
-    """Advance a thread-block parallel BVH query and return the next batch of results as a tile.
-
-    Alias for :func:`~warp.tile_bvh_query_next`; see that function for usage details and
-    an example.
-
-    Args:
-        query: A thread-block BVH query.
-
-    Returns:
-        A register tile with one result index per thread. Test each index for ``>= 0``.
-
-    .. deprecated:: 1.18
-        Use :func:`~warp.tile_bvh_query_next` instead."""
-    ...
-
 def tile_bvh_query_aabb(id: uint64, low: vec3f, high: vec3f) -> BvhQueryTiled:
     """Construct an axis-aligned bounding box query against a :class:`warp.Bvh` for thread-block parallel traversal.
 
@@ -8098,40 +8046,6 @@ def mesh_query_aabb_next(query: MeshQueryAABB | MeshQuery, index: int32 | int) -
 
     Returns:
         ``True`` if another matching triangle was found, otherwise ``False``."""
-    ...
-
-def mesh_query_aabb_tiled(id: uint64, low: vec3f, high: vec3f) -> MeshQueryAABBTiled:
-    """Construct an axis-aligned bounding box query against a :class:`warp.Mesh` for thread-block parallel traversal.
-
-    Alias for :func:`~warp.tile_mesh_query_aabb`; see that function for usage details and
-    an example.
-
-    Args:
-        id: The mesh identifier (must be the same for all threads in the block)
-        low: The lower bound of the query box, in the mesh's local space (must be the same for all threads in the block)
-        high: The upper bound of the query box, in the mesh's local space (must be the same for all threads in the block)
-
-    Returns:
-        A :class:`warp.MeshQueryAABBTiled`.
-
-    .. deprecated:: 1.18
-        Use :func:`~warp.tile_mesh_query_aabb` instead."""
-    ...
-
-def mesh_query_aabb_next_tiled(query: MeshQueryAABBTiled) -> Tile[int32, tuple[int]]:
-    """Advance a thread-block parallel mesh AABB query and return the next batch of results as a tile.
-
-    Alias for :func:`~warp.tile_mesh_query_aabb_next`; see that function for usage details
-    and an example.
-
-    Args:
-        query: A thread-block mesh AABB query.
-
-    Returns:
-        A register tile with one face index per thread. Test each index for ``>= 0``.
-
-    .. deprecated:: 1.18
-        Use :func:`~warp.tile_mesh_query_aabb_next` instead."""
     ...
 
 def tile_mesh_query_aabb(id: uint64, low: vec3f, high: vec3f) -> MeshQueryAABBTiled:
