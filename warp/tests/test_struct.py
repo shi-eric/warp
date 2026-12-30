@@ -1,18 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import contextlib
 import gc  # Added for garbage collection tests
-import io
 import unittest
-import warnings
 import weakref
 from typing import Any, Literal
 
 import numpy as np
 
 import warp as wp
-from warp._src import logger as _logger
 from warp.fem import Sample as StructFromAnotherModule
 from warp.tests.unittest_utils import *
 
@@ -1043,7 +1039,19 @@ class TestStruct(unittest.TestCase):
             t: wp.transform
 
         fields = (("v", "vec3f"), ("m", "mat22f"), ("q", "quatf"), ("t", "transformf"))
-        values = (123, 1.5, wp.float32(1.5), wp.int32(2))
+        values = (
+            123,
+            1.5,
+            wp.float32(1.5),
+            wp.int32(2),
+            True,
+            np.bool_(True),
+            wp.bool(True),
+            np.float32(1.5),
+            np.float64(1.5),
+            np.int64(3),
+            np.uint64(3),
+        )
 
         for field, type_name in fields:
             for value in values:
@@ -1076,41 +1084,6 @@ class TestStruct(unittest.TestCase):
         # None still zero-initializes.
         s.v = None
         assert_np_equal(np.array(s.v), np.zeros(3, dtype=np.float32))
-
-    def test_struct_numpy_and_boolean_scalar_to_composite_field_deprecated(self):
-        """Verify that NumPy numeric scalars and Python, NumPy, and Warp Booleans must warn while promotion is supported."""
-
-        @wp.struct
-        class CompositeFieldStruct:
-            v: wp.vec3
-            m: wp.mat22
-            q: wp.quat
-            t: wp.transform
-
-        fields = (("v", "vec3f"), ("m", "mat22f"), ("q", "quatf"), ("t", "transformf"))
-        values = (True, np.bool_(True), wp.bool(True), np.float32(1.5), np.int64(3))
-
-        saved_warnings_seen = _logger._warnings_seen.copy()
-        try:
-            for field, type_name in fields:
-                for value in values:
-                    with self.subTest(field=field, value_type=type(value).__name__):
-                        s = CompositeFieldStruct()
-                        _logger._warnings_seen.clear()
-                        with warnings.catch_warnings(), contextlib.redirect_stderr(io.StringIO()) as stderr:
-                            warnings.simplefilter("always", DeprecationWarning)
-                            setattr(s, field, value)
-
-                        self.assertRegex(
-                            stderr.getvalue(),
-                            rf"type `{type(value).__name__}`.*`{type_name}`.*struct field '{field}'.*deprecated",
-                        )
-
-                        result = np.array(getattr(s, field)).reshape(-1)
-                        assert_np_equal(result, np.full(result.size, float(value), dtype=np.float32))
-        finally:
-            _logger._warnings_seen.clear()
-            _logger._warnings_seen.update(saved_warnings_seen)
 
     def test_nested_vec_assignment(self):
         v = VecStruct()

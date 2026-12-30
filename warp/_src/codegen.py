@@ -691,17 +691,7 @@ def _make_struct_field_setter(cls, field: str, var_type: type):
         elif type(value) is var_type:
             setattr(inst._ctype, field, value)
         else:
-            if isinstance(value, (builtins.bool, warp.bool, np.bool_, np.integer, np.floating)):
-                log_warning(
-                    f"Implicit conversion from a value of type `{type(value).__name__}` to the composite type "
-                    f"`{type_repr(var_type)}` for struct field '{field}' is deprecated. "
-                    f"Construct the value explicitly, e.g.: `{type_repr(var_type)}(...)`.",
-                    category=DeprecationWarning,
-                    stacklevel=3,
-                )
-                # Normalize values so transformations broadcast like the other composite types.
-                value = float(value) if isinstance(value, np.floating) else int(value)
-            elif not hasattr(value, "__len__"):
+            if not hasattr(value, "__len__"):
                 raise TypeError(
                     f"Struct field '{field}' expects {type_repr(var_type)} but got a single "
                     f"value of type {type(value).__name__}. Construct the value explicitly, "

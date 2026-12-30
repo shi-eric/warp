@@ -1,15 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import contextlib
-import io
 import unittest
-import warnings
 
 import numpy as np
 
 import warp as wp
-from warp._src import logger as _logger
 from warp.tests.unittest_utils import *
 
 dim_x = wp.constant(2)
@@ -725,7 +721,19 @@ class TestLaunch(unittest.TestCase):
             (kernel_quat_param, "q", "quatf"),
             (kernel_transform_param, "t", "transformf"),
         )
-        values = (123, 1.5, wp.float32(1.5), wp.int32(2))
+        values = (
+            123,
+            1.5,
+            wp.float32(1.5),
+            wp.int32(2),
+            True,
+            np.bool_(True),
+            wp.bool(True),
+            np.float32(1.5),
+            np.float64(1.5),
+            np.int64(3),
+            np.uint64(3),
+        )
 
         for kernel, param, type_name in kernels:
             for value in values:
@@ -747,42 +755,17 @@ class TestLaunch(unittest.TestCase):
 
         wp.synchronize_device()
 
-    def test_launch_numpy_and_boolean_scalar_to_composite_param_deprecated(self):
-        """Verify that NumPy numeric scalars and Python, NumPy, and Warp Booleans must warn while promotion is supported."""
-        values = (True, np.bool_(True), wp.bool(True), np.float32(1.5), np.int64(3))
-        params = (("v", "vec3f"), ("m", "mat22f"), ("q", "quatf"), ("t", "transformf"))
-        out = wp.empty(18, dtype=float)
-
-        saved_warnings_seen = _logger._warnings_seen.copy()
-        try:
-            for value in values:
-                with self.subTest(value_type=type(value).__name__):
-                    _logger._warnings_seen.clear()
-                    with warnings.catch_warnings(), contextlib.redirect_stderr(io.StringIO()) as stderr:
-                        warnings.simplefilter("always", DeprecationWarning)
-                        wp.launch(kernel_composite_params, dim=1, inputs=[value, value, value, value, out])
-
-                    warning_output = stderr.getvalue()
-                    for param, type_name in params:
-                        self.assertRegex(
-                            warning_output,
-                            rf"type `{type(value).__name__}`.*`{type_name}`.*kernel parameter '{param}'.*deprecated",
-                        )
-
-                    assert_np_equal(out.numpy(), np.full(18, float(value), dtype=np.float32))
-        finally:
-            _logger._warnings_seen.clear()
-            _logger._warnings_seen.update(saved_warnings_seen)
-
     def test_launch_cmd_set_param_scalar_to_composite_rejected(self):
         """Verify that a single value set on a recorded launch's composite parameter must be rejected."""
         cmd = wp.Launch(kernel_vec3_param, wp.get_device())
 
-        with self.assertRaisesRegex(RuntimeError, r"argument 'v' expects vec3f but got a single value"):
-            cmd.set_param_at_index(0, 123)
+        for value in (123, np.float32(1.5), wp.bool(True)):
+            with self.subTest(value_type=type(value).__name__):
+                with self.assertRaisesRegex(RuntimeError, r"argument 'v' expects vec3f but got a single value"):
+                    cmd.set_param_at_index(0, value)
 
-        with self.assertRaisesRegex(RuntimeError, r"argument 'v' expects vec3f but got a single value"):
-            cmd.set_param_by_name("v", 123)
+                with self.assertRaisesRegex(RuntimeError, r"argument 'v' expects vec3f but got a single value"):
+                    cmd.set_param_by_name("v", value)
 
         # Explicit construction must keep working.
         cmd.set_param_by_name("v", wp.vec3(1.0, 2.0, 3.0))

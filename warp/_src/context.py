@@ -11954,17 +11954,7 @@ def pack_arg(kernel, arg_type, arg_name, value, device, adjoint=False):
         if warp._src.types.types_equal(type(value), arg_type):
             return value
         else:
-            if isinstance(value, (bool, warp.bool, np.bool_, np.integer, np.floating)):
-                log_warning(
-                    f"Implicit conversion from a value of type `{type(value).__name__}` to the composite type "
-                    f"`{type_str(arg_type)}` for kernel parameter '{arg_name}' is deprecated. "
-                    f"Construct the value explicitly, e.g.: `{type_str(arg_type)}(...)`.",
-                    category=DeprecationWarning,
-                    stacklevel=4,
-                )
-                # Normalize values so transformations broadcast like the other composite types.
-                value = float(value) if isinstance(value, np.floating) else int(value)
-            elif value is not None and not hasattr(value, "__len__"):
+            if value is not None and not hasattr(value, "__len__"):
                 raise RuntimeError(
                     f"Error launching kernel '{kernel.key}', argument '{arg_name}' expects "
                     f"{type_str(arg_type)} but got a single value of type {type(value).__name__}. "
